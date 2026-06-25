@@ -1,0 +1,707 @@
+"use client";
+
+import { API_BASE_URL, apiUrl } from "@/lib/api";
+import { useRouter } from "next/navigation";
+import {
+  useEffect,
+  useState,
+  type ChangeEvent,
+  type FormEvent,
+} from "react";
+import AppRail from "@/components/AppRail";
+import {
+  DIET_OPTIONS,
+  GOAL_OPTIONS,
+  LEVEL_OPTIONS,
+  WORKOUT_DAY_OPTIONS,
+  labelizeProfileValue,
+  targetWeightForGoal,
+} from "@/lib/profileOptions";
+
+type UserData = {
+  id: number;
+  name: string;
+  email: string;
+};
+
+type ProfileData = {
+  id?: number;
+  name: string;
+  email?: string;
+  age: number;
+  gender: string;
+  height_cm: number;
+  weight_kg: number;
+  goal: string;
+  activity_level: string;
+  diet_preference: string;
+  injuries?: string | null;
+  experience_level: string;
+  workout_days: number;
+};
+
+type TrainerReport = {
+  profile: ProfileData;
+  progress_analytics?: {
+    current_streak?: number;
+  };
+};
+
+type FormState = {
+  name: string;
+  age: string;
+  gender: string;
+  height_cm: string;
+  weight_kg: string;
+  goal: string;
+  activity_level: string;
+  experience_level: string;
+  diet_preference: string;
+  injuries: string;
+  workout_days: string;
+};
+
+export default function ProfilePage() {
+  const router = useRouter();
+  const [userData, setUserData] = useState<UserData | null>(null);
+  const [profile, setProfile] = useState<ProfileData | null>(null);
+  const [streak, setStreak] = useState(0);
+  const [form, setForm] = useState<FormState>({
+    name: "",
+    age: "",
+    gender: "",
+    height_cm: "",
+    weight_kg: "",
+    goal: "",
+    activity_level: "",
+    experience_level: "",
+    diet_preference: "",
+    injuries: "",
+    workout_days: "",
+  });
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [isEditing, setIsEditing] = useState(false);
+  const [message, setMessage] = useState("");
+
+  useEffect(() => {
+    async function loadUserProfile() {
+      const token = localStorage.getItem("token");
+
+      if (!token) {
+        router.push("/signin");
+        return;
+      }
+
+      try {
+        const meResponse = await fetch(
+          `${API_BASE_URL}/me?token=${token}`,
+        );
+
+        if (!meResponse.ok) {
+          localStorage.removeItem("token");
+          localStorage.removeItem("profile_id");
+          router.push("/signin");
+          return;
+        }
+
+        const meData = (await meResponse.json()) as UserData;
+        setUserData(meData);
+        localStorage.setItem("profile_id", String(meData.id));
+
+        const reportResponse = await fetch(
+          `${API_BASE_URL}/trainer-report/${meData.id}`,
+        );
+
+        if (!reportResponse.ok) {
+          throw new Error("Failed to fetch trainer report");
+        }
+
+        const reportData = (await reportResponse.json()) as TrainerReport;
+        const reportProfile = reportData.profile;
+
+        setProfile(reportProfile);
+        setStreak(reportData.progress_analytics?.current_streak ?? 0);
+        setForm({
+          name: reportProfile.name,
+          age: String(reportProfile.age),
+          gender: reportProfile.gender,
+          height_cm: String(reportProfile.height_cm),
+          weight_kg: String(reportProfile.weight_kg),
+          goal: reportProfile.goal,
+          activity_level: reportProfile.activity_level,
+          experience_level: reportProfile.experience_level,
+          diet_preference: reportProfile.diet_preference,
+          injuries: reportProfile.injuries || "",
+          workout_days: String(reportProfile.workout_days),
+        });
+      } catch (error) {
+        console.error("Error loading profile:", error);
+        router.push("/signin");
+      } finally {
+        setLoading(false);
+      }
+    }
+
+    loadUserProfile();
+  }, [router]);
+
+  function handleChange(
+    event: ChangeEvent<HTMLInputElement | HTMLSelectElement>,
+  ) {
+    setForm((current) => ({
+      ...current,
+      [event.target.name]: event.target.value,
+    }));
+  }
+
+  async function handleSave(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    if (!userData) {
+      return;
+    }
+
+    setSaving(true);
+    setMessage("");
+
+    try {
+      const response = await fetch(
+        `${API_BASE_URL}/profiles/${userData.id}`,
+        {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            name: form.name,
+            age: Number(form.age),
+            gender: form.gender,
+            height_cm: Number(form.height_cm),
+            weight_kg: Number(form.weight_kg),
+            goal: form.goal,
+            activity_level: form.activity_level,
+            experience_level: form.experience_level,
+            diet_preference: form.diet_preference,
+            injuries: form.injuries,
+            workout_days: Number(form.workout_days),
+          }),
+        },
+      );
+
+      if (!response.ok) {
+        throw new Error("Failed to update profile");
+      }
+
+      const updatedProfile = (await response.json()) as ProfileData;
+      setProfile(updatedProfile);
+      setForm({
+        name: updatedProfile.name,
+        age: String(updatedProfile.age),
+        gender: updatedProfile.gender,
+        height_cm: String(updatedProfile.height_cm),
+        weight_kg: String(updatedProfile.weight_kg),
+        goal: updatedProfile.goal,
+        activity_level: updatedProfile.activity_level,
+        experience_level: updatedProfile.experience_level,
+        diet_preference: updatedProfile.diet_preference,
+        injuries: updatedProfile.injuries || "",
+        workout_days: String(updatedProfile.workout_days),
+      });
+      setIsEditing(false);
+      setMessage("Profile updated successfully.");
+      setTimeout(() => setMessage(""), 3000);
+    } catch (error) {
+      console.error("Error saving profile:", error);
+      setMessage("Failed to update profile. Please try again.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  function handleLogout() {
+    localStorage.removeItem("token");
+    localStorage.removeItem("profile_id");
+    router.push("/");
+  }
+
+  if (loading) {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-[#0a0a0a] text-[#e5e2e1]">
+        <div className="rounded-xl border border-white/10 bg-[#121212]/70 p-8 text-center shadow-2xl backdrop-blur-xl">
+          <div className="mx-auto mb-5 h-12 w-12 animate-spin rounded-full border-4 border-[#caf300]/30 border-t-[#caf300]" />
+          <p className="text-lg font-semibold">Loading your profile...</p>
+        </div>
+      </main>
+    );
+  }
+
+  if (!userData || !profile) {
+    return null;
+  }
+
+  const selectedWorkoutDays = Number(form.workout_days || profile.workout_days);
+
+  return (
+    <main className="min-h-screen bg-[#0a0a0a] text-[#e5e2e1]">
+      <AppRail active="profile" onLogout={handleLogout} />
+
+      <header className="fixed top-0 z-40 flex w-full items-center justify-between bg-[#0a0a0a]/70 px-4 py-6 backdrop-blur-xl md:left-28 md:w-[calc(100%-7rem)] md:px-8">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-white md:text-3xl">
+            Good morning, {firstName(profile.name)}
+          </h1>
+        </div>
+
+        <div className="flex items-center gap-5">
+          <button className="rounded-full p-2 text-white transition hover:bg-white/10">
+            <span className="material-symbols-outlined">notifications</span>
+          </button>
+          <ProfileAvatar name={profile.name} size="sm" />
+        </div>
+      </header>
+
+      <section className="min-h-screen px-4 pb-28 pt-32 md:ml-28 md:px-8">
+        <div className="mx-auto max-w-7xl">
+          <section className="rounded-xl border border-white/10 bg-[#121212]/70 p-6 shadow-2xl backdrop-blur-xl transition hover:border-[#caf300]/30 md:p-12">
+            <div className="flex flex-col items-center gap-8 md:flex-row">
+              <div className="relative">
+                <div className="absolute -inset-1 rounded-full bg-[#caf300] opacity-25 blur transition" />
+                <ProfileAvatar name={profile.name} size="lg" />
+              </div>
+
+              <div className="flex-1 text-center md:text-left">
+                <h2 className="text-5xl font-black tracking-tight text-white">
+                  {profile.name}
+                </h2>
+
+                <div className="mt-6 flex flex-wrap justify-center gap-6 md:justify-start">
+                  <HeroStat label="Goal" value={labelize(profile.goal)} accent />
+                  <Divider />
+                  <HeroStat label="Level" value={labelize(profile.experience_level)} />
+                  <Divider />
+                  <HeroStat label="Streak" value={`${streak || 0} days`} />
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setIsEditing((current) => !current)}
+                className="flex items-center gap-2 rounded-lg bg-white px-6 py-3 text-sm font-bold text-[#0a0a0a] transition hover:bg-[#f97316] hover:text-white"
+              >
+                <span className="material-symbols-outlined text-base">edit</span>
+                {isEditing ? "Close editor" : "Edit profile"}
+              </button>
+            </div>
+          </section>
+
+          {message && (
+            <div
+              className={`mt-6 rounded-xl border p-4 text-sm ${
+                message.includes("successfully")
+                  ? "border-[#4edea3]/30 bg-[#4edea3]/10 text-[#bfffe4]"
+                  : "border-red-400/30 bg-red-500/10 text-red-200"
+              }`}
+            >
+              {message}
+            </div>
+          )}
+
+          {isEditing && (
+            <form
+              onSubmit={handleSave}
+              className="mt-6 rounded-xl border border-[#caf300]/20 bg-[#121212]/70 p-6 shadow-2xl backdrop-blur-xl"
+            >
+              <div className="grid gap-4 md:grid-cols-4">
+                <ProfileInput
+                  label="Name"
+                  name="name"
+                  value={form.name}
+                  onChange={handleChange}
+                />
+                <ProfileInput
+                  label="Age"
+                  name="age"
+                  value={form.age}
+                  onChange={handleChange}
+                  type="number"
+                />
+                <ProfileSelect
+                  label="Gender"
+                  name="gender"
+                  value={form.gender}
+                  onChange={handleChange}
+                  options={[
+                    ["male", "Male"],
+                    ["female", "Female"],
+                    ["other", "Other"],
+                  ]}
+                />
+                <ProfileInput
+                  label="Height (cm)"
+                  name="height_cm"
+                  value={form.height_cm}
+                  onChange={handleChange}
+                  type="number"
+                />
+                <ProfileInput
+                  label="Weight (kg)"
+                  name="weight_kg"
+                  value={form.weight_kg}
+                  onChange={handleChange}
+                  type="number"
+                />
+                <ProfileSelect
+                  label="Goal"
+                  name="goal"
+                  value={form.goal}
+                  onChange={handleChange}
+                  options={GOAL_OPTIONS}
+                />
+                <ProfileSelect
+                  label="Activity"
+                  name="activity_level"
+                  value={form.activity_level}
+                  onChange={handleChange}
+                  options={LEVEL_OPTIONS}
+                />
+                <ProfileSelect
+                  label="Experience"
+                  name="experience_level"
+                  value={form.experience_level}
+                  onChange={handleChange}
+                  options={LEVEL_OPTIONS}
+                />
+                <ProfileSelect
+                  label="Diet"
+                  name="diet_preference"
+                  value={form.diet_preference}
+                  onChange={handleChange}
+                  options={DIET_OPTIONS}
+                />
+                <ProfileSelect
+                  label="Workout days"
+                  name="workout_days"
+                  value={form.workout_days}
+                  onChange={handleChange}
+                  options={WORKOUT_DAY_OPTIONS}
+                />
+                <div className="md:col-span-2">
+                  <ProfileInput
+                    label="Allergies / Injuries"
+                    name="injuries"
+                    value={form.injuries}
+                    onChange={handleChange}
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                disabled={saving}
+                className="mt-5 w-full rounded-xl bg-[#caf300] px-6 py-4 text-lg font-black text-[#171e00] transition hover:bg-[#d7ff28] disabled:cursor-not-allowed disabled:opacity-60 md:w-auto"
+              >
+                {saving ? "Saving..." : "Save changes"}
+              </button>
+            </form>
+          )}
+
+          <div className="mt-6 grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
+            <ProfileCard title="Personal Info" icon="edit" onEdit={() => setIsEditing(true)}>
+              <InfoRow icon="calendar_today" label="Age" value={`${profile.age} yrs`} />
+              <InfoRow icon="height" label="Height" value={`${formatNumber(profile.height_cm)} cm`} />
+              <InfoRow icon="monitor_weight" label="Weight" value={`${formatNumber(profile.weight_kg)} kg`} />
+              <InfoRow icon="person" label="Gender" value={labelize(profile.gender)} />
+            </ProfileCard>
+
+            <ProfileCard title="Fitness Goal" icon="edit" onEdit={() => setIsEditing(true)}>
+              <PillRow label="Primary Goal" value={labelize(profile.goal)} tone="primary" />
+              <PillRow label="Target Weight" value={`${targetWeight(profile)} kg`} tone="outline" />
+              <PillRow label="Activity Level" value={labelize(profile.activity_level)} tone="orange" />
+              <PillRow label="Experience" value={labelize(profile.experience_level)} tone="secondary" />
+            </ProfileCard>
+
+            <ProfileCard title="Preferences" icon="settings" onEdit={() => setIsEditing(true)}>
+              <div>
+                <p className="mb-3 text-xs font-bold uppercase tracking-wide text-[#c5c9ac]">
+                  Workout Days
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  {["M", "T", "W", "T", "F", "S", "S"].map((day, index) => (
+                    <span
+                      key={`${day}-${index}`}
+                      className={`rounded-lg px-3 py-1 text-xs font-bold ${
+                        index < selectedWorkoutDays
+                          ? "bg-[#caf300] text-[#171e00]"
+                          : "bg-[#353534] text-white"
+                      }`}
+                    >
+                      {day}
+                    </span>
+                  ))}
+                </div>
+              </div>
+              <PlainRow label="Dietary Path" value={labelize(profile.diet_preference)} />
+              <PlainRow label="Allergies/Injuries" value={profile.injuries || "None"} />
+            </ProfileCard>
+
+            <ProfileCard title="Account Security" className="lg:col-span-2">
+              <div className="grid gap-3 md:grid-cols-2">
+                <AccountRow label="Email" value={userData.email} />
+                <AccountRow label="Password" value="••••••••••••" />
+              </div>
+            </ProfileCard>
+          </div>
+
+          <div className="mt-6 flex justify-center">
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="flex w-full max-w-md items-center justify-center gap-4 rounded-xl border-2 border-red-500 px-6 py-5 text-2xl font-bold text-red-500 transition hover:bg-red-500 hover:text-white"
+            >
+              <span className="material-symbols-outlined">logout</span>
+              Log out
+            </button>
+          </div>
+        </div>
+      </section>
+    </main>
+  );
+}
+
+function ProfileAvatar({
+  name,
+  size,
+}: {
+  name: string;
+  size: "sm" | "lg";
+}) {
+  const sizeClass =
+    size === "lg"
+      ? "h-32 w-32 text-5xl md:h-40 md:w-40"
+      : "h-10 w-10 text-base";
+
+  return (
+    <div
+      className={`${sizeClass} relative flex shrink-0 items-center justify-center overflow-hidden rounded-full border-2 border-[#caf300] bg-[radial-gradient(circle_at_35%_25%,#3a3939,#0e0e0e_70%)] font-black text-[#caf300] shadow-[0_0_35px_rgba(202,243,0,0.18)]`}
+    >
+      {initials(name)}
+    </div>
+  );
+}
+
+function HeroStat({
+  label,
+  value,
+  accent = false,
+}: {
+  label: string;
+  value: string;
+  accent?: boolean;
+}) {
+  return (
+    <div className="flex flex-col">
+      <span className="text-xs font-bold uppercase tracking-wide text-[#c5c9ac]">
+        {label}
+      </span>
+      <span className={`text-2xl font-bold ${accent ? "text-[#caf300]" : "text-white"}`}>
+        {value}
+      </span>
+    </div>
+  );
+}
+
+function Divider() {
+  return <div className="hidden h-12 w-px bg-[#444932] md:block" />;
+}
+
+function ProfileCard({
+  title,
+  icon,
+  className = "",
+  onEdit,
+  children,
+}: {
+  title: string;
+  icon?: string;
+  className?: string;
+  onEdit?: () => void;
+  children: React.ReactNode;
+}) {
+  return (
+    <section
+      className={`rounded-xl border border-white/10 bg-[#121212]/70 p-6 shadow-2xl backdrop-blur-xl transition hover:border-[#caf300]/30 ${className}`}
+    >
+      <div className="mb-6 flex items-center justify-between border-b border-[#444932] pb-3">
+        <h3 className="text-2xl font-bold text-white">{title}</h3>
+        {icon && (
+          <button
+            type="button"
+            onClick={onEdit}
+            className="rounded-full p-1 text-[#f97316] transition hover:bg-[#f97316]/10 hover:text-[#ffad6f]"
+            aria-label={`Edit ${title}`}
+          >
+            <span className="material-symbols-outlined">{icon}</span>
+          </button>
+        )}
+      </div>
+      <div className="flex flex-col gap-5">{children}</div>
+    </section>
+  );
+}
+
+function InfoRow({
+  icon,
+  label,
+  value,
+}: {
+  icon: string;
+  label: string;
+  value: string;
+}) {
+  return (
+    <div className="flex items-center justify-between gap-4">
+      <div className="flex items-center gap-3 text-[#c5c9ac]">
+        <span className="material-symbols-outlined">{icon}</span>
+        <span>{label}</span>
+      </div>
+      <span className="text-lg font-bold text-white">{value}</span>
+    </div>
+  );
+}
+
+function PillRow({
+  label,
+  value,
+  tone,
+}: {
+  label: string;
+  value: string;
+  tone: "primary" | "outline" | "orange" | "secondary";
+}) {
+  const toneClass = {
+    primary: "bg-[#caf300] text-[#171e00]",
+    outline: "border border-[#caf300]/30 text-[#caf300]",
+    orange: "bg-orange-500/20 text-orange-300",
+    secondary: "bg-[#00a572] text-[#00311f]",
+  }[tone];
+
+  return (
+    <div className="flex items-center justify-between gap-4">
+      <span className="text-[#c5c9ac]">{label}</span>
+      <span className={`rounded-full px-3 py-1 text-xs font-bold ${toneClass}`}>
+        {value}
+      </span>
+    </div>
+  );
+}
+
+function PlainRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex items-center justify-between gap-4">
+      <span className="text-[#c5c9ac]">{label}</span>
+      <span className="font-bold text-white">{value}</span>
+    </div>
+  );
+}
+
+function AccountRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex cursor-pointer items-center justify-between gap-4 rounded-lg border border-[#444932] bg-[#1c1b1b] p-4 transition hover:border-[#f97316]">
+      <div className="min-w-0">
+        <p className="text-xs font-bold text-[#c5c9ac]">{label}</p>
+        <p className="mt-1 truncate text-white">{value}</p>
+      </div>
+      <span className="material-symbols-outlined text-[#c5c9ac]">chevron_right</span>
+    </div>
+  );
+}
+
+function ProfileInput({
+  label,
+  name,
+  value,
+  onChange,
+  type = "text",
+}: {
+  label: string;
+  name: string;
+  value: string;
+  onChange: (event: ChangeEvent<HTMLInputElement>) => void;
+  type?: string;
+}) {
+  return (
+    <label className="block">
+      <span className="mb-2 block text-xs font-bold uppercase tracking-wide text-[#c5c9ac]">
+        {label}
+      </span>
+      <input
+        name={name}
+        value={value}
+        onChange={onChange}
+        type={type}
+        className="w-full rounded-xl border border-white/10 bg-[#1c1b1b] px-4 py-3 text-white outline-none transition hover:border-[#f97316]/40 focus:border-[#f97316]"
+      />
+    </label>
+  );
+}
+
+function ProfileSelect({
+  label,
+  name,
+  value,
+  onChange,
+  options,
+}: {
+  label: string;
+  name: string;
+  value: string;
+  onChange: (event: ChangeEvent<HTMLSelectElement>) => void;
+  options: ReadonlyArray<ReadonlyArray<string>>;
+}) {
+  return (
+    <label className="block">
+      <span className="mb-2 block text-xs font-bold uppercase tracking-wide text-[#c5c9ac]">
+        {label}
+      </span>
+      <select
+        name={name}
+        value={value}
+        onChange={onChange}
+        className="w-full rounded-xl border border-white/10 bg-[#1c1b1b] px-4 py-3 text-white outline-none transition hover:border-[#f97316]/40 focus:border-[#f97316]"
+      >
+        {options.map(([optionValue, optionLabel]) => (
+          <option key={optionValue} value={optionValue}>
+            {optionLabel}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+}
+
+function firstName(name: string) {
+  return name.trim().split(" ")[0] || "Athlete";
+}
+
+function initials(name: string) {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  return parts
+    .slice(0, 2)
+    .map((part) => part[0]?.toUpperCase())
+    .join("") || "V";
+}
+
+function labelize(value: string) {
+  return labelizeProfileValue(value);
+}
+
+function formatNumber(value: number) {
+  return Number.isInteger(value) ? String(value) : value.toFixed(1);
+}
+
+function targetWeight(profile: ProfileData) {
+  return formatNumber(targetWeightForGoal(profile.goal, profile.weight_kg));
+}
+
+

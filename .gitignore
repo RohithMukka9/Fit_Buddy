@@ -1,0 +1,45 @@
+# Environment
+.env
+.env.*
+*.env
+
+# Python
+.venv/
+venv/
+backend/.venv/
+backend/venv/
+**/__pycache__/
+*.py[cod]
+
+# Node / Next
+node_modules/
+.next/
+out/
+*.tsbuildinfo
+next-env.d.ts
+
+# AI / local tools
+.agents/
+.codex/
+.impeccable/
+.cursor/
+frontend/.cursor/
+frontend/.codex/
+frontend/.impeccable/
+
+# Temporary exports
+frontend/public/web application/
+*.zip
+
+# Logs / OS
+*.log
+.DS_Store
+Thumbs.db
+
+# Vercel
+.vercel/
+
+# Test/cache
+coverage/
+.pytest_cache/
+.coverage
