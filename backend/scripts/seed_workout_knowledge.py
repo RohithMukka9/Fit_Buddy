@@ -7,6 +7,7 @@ sys.path.append(
 )
 from app.database import SessionLocal, Base, engine
 from app.models import WorkoutTemplate, WorkoutExercise
+from app.services.profile_normalization import normalize_goal, normalize_level
 
 
 EXCEL_FILE = (
@@ -28,8 +29,8 @@ def seed_workout_templates(db):
     for _, row in df.iterrows():
         template = WorkoutTemplate(
             template_id=str(row.get("template_id")),
-            goal=clean_value(row.get("goal")),
-            level=clean_value(row.get("level")),
+            goal=normalize_goal(clean_value(row.get("goal"))),
+            level=normalize_level(clean_value(row.get("level"))),
             location=clean_value(row.get("location")),
             day_number=int(row.get("day_number")),
             day_name=clean_value(row.get("day_name")),
