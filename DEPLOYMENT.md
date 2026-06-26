@@ -16,6 +16,7 @@ Required production secrets:
 ```env
 DATABASE_URL=postgresql://...
 GEMINI_API_KEY=...
+AUTH_SECRET_KEY=generate-a-long-random-secret
 AI_PRIMARY_PROVIDER=gemini
 GEMINI_API_MODE=generate_content
 GEMINI_MODEL=gemini-2.5-flash
@@ -27,6 +28,15 @@ Optional:
 ```env
 XAI_API_KEY=...
 XAI_MODEL=grok-4.3
+GOOGLE_CLIENT_ID=...
+GOOGLE_CLIENT_SECRET=...
+GOOGLE_REDIRECT_URI=https://your-backend-url/oauth/google/callback
+SMTP_HOST=...
+SMTP_PORT=587
+SMTP_USER=...
+SMTP_PASSWORD=...
+SMTP_FROM=no-reply@your-domain.com
+SMTP_TLS=true
 ```
 
 ## 2. Create Neon Postgres
@@ -55,11 +65,38 @@ Backend environment variables:
 ```env
 DATABASE_URL=your-neon-postgres-url
 GEMINI_API_KEY=your-rotated-gemini-key
+AUTH_SECRET_KEY=your-long-random-auth-secret
 AI_PRIMARY_PROVIDER=gemini
 GEMINI_API_MODE=generate_content
 GEMINI_MODEL=gemini-2.5-flash
 AI_PROVIDER_TIMEOUT_SECONDS=25
 FRONTEND_ORIGINS=https://your-vercel-app.vercel.app
+FRONTEND_BASE_URL=https://your-vercel-app.vercel.app
+```
+
+For email verification and password reset emails, configure SMTP:
+
+```env
+SMTP_HOST=smtp.example.com
+SMTP_PORT=587
+SMTP_USER=your-smtp-username
+SMTP_PASSWORD=your-smtp-password
+SMTP_FROM=no-reply@your-domain.com
+SMTP_TLS=true
+```
+
+For Google OAuth, create a Google OAuth web client and add:
+
+```env
+GOOGLE_CLIENT_ID=your-google-client-id
+GOOGLE_CLIENT_SECRET=your-google-client-secret
+GOOGLE_REDIRECT_URI=https://your-backend-url/oauth/google/callback
+```
+
+Also add this authorized redirect URI in Google Cloud Console:
+
+```txt
+https://your-backend-url/oauth/google/callback
 ```
 
 After deployment, test:
@@ -142,14 +179,17 @@ Then redeploy/restart backend.
 Test this flow:
 
 1. Sign up.
-2. Sign in.
-3. Dashboard loads.
-4. Profile edits save.
-5. Workout page loads.
-6. Exercise checkboxes save.
-7. Diet meal logging saves.
-8. Check-in saves with date.
-9. AI Trainer answers with current workout, diet, check-in, and profile context.
+2. Verify the signup email.
+3. Sign in.
+4. Request and complete a password reset.
+5. Sign in with Google if OAuth is configured.
+6. Dashboard loads.
+7. Profile edits save.
+8. Workout page loads.
+9. Exercise checkboxes save.
+10. Diet meal logging saves.
+11. Check-in saves with date.
+12. AI Trainer answers with current workout, diet, check-in, and profile context.
 
 ## Deployment Notes
 
