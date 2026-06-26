@@ -103,7 +103,26 @@ export default function SignupPage() {
       if (oauthToken) {
         router.push("/signin");
       } else {
-        setMessage("Profile created. Check your email to verify your account before signing in.");
+        const loginResponse = await fetch(apiUrl("/login"), {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            email: form.email,
+            password: form.password,
+          }),
+        });
+        const loginData = await loginResponse.json();
+
+        if (!loginResponse.ok) {
+          router.push("/signin");
+          return;
+        }
+
+        localStorage.setItem("token", loginData.access_token);
+        localStorage.setItem("profile_id", String(data.id));
+        router.push("/dashboard");
       }
     } else {
       setMessage(data.detail || "Signup failed. Please check your details and try again.");
@@ -145,7 +164,7 @@ export default function SignupPage() {
           </h1>
           <p className="mt-3 max-w-2xl text-[#c5c9ac]">
             Sign up to get a personalized workout and diet plan tailored to your
-            goals. Password accounts require email verification.
+            goals.
           </p>
         </div>
 

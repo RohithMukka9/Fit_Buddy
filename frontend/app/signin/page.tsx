@@ -16,7 +16,6 @@ export default function SignInPage() {
   });
 
   const [message, setMessage] = useState("");
-  const [needsVerification, setNeedsVerification] = useState(false);
   const [isGoogleLoading, setIsGoogleLoading] = useState(false);
 
   useEffect(() => {
@@ -39,7 +38,6 @@ export default function SignInPage() {
       ...form,
       [e.target.name]: e.target.value,
     });
-    setNeedsVerification(false);
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -59,12 +57,7 @@ export default function SignInPage() {
       const loginData = await loginResponse.json();
 
       if (!loginResponse.ok) {
-        if (loginResponse.status === 403) {
-          setNeedsVerification(true);
-          setMessage("Please verify your email before signing in.");
-        } else {
-          setMessage(loginData.detail || "Invalid email or password.");
-        }
+        setMessage(loginData.detail || "Invalid email or password.");
         return;
       }
 
@@ -110,23 +103,6 @@ export default function SignInPage() {
     } finally {
       setIsGoogleLoading(false);
     }
-  }
-
-  async function resendVerification() {
-    if (!form.email) {
-      setMessage("Enter your email first, then request a new verification link.");
-      return;
-    }
-
-    const response = await fetch(apiUrl("/auth/resend-verification"), {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ email: form.email }),
-    });
-    const data = await response.json();
-    setMessage(data.message || "If needed, a new verification link has been sent.");
   }
 
   return (
@@ -198,15 +174,6 @@ export default function SignInPage() {
             <Link href="/forgot-password" className="font-bold text-[#c5c9ac] transition hover:text-[#f97316]">
               Forgot password?
             </Link>
-            {needsVerification && (
-              <button
-                type="button"
-                onClick={resendVerification}
-                className="font-bold text-[#f97316] transition hover:text-white"
-              >
-                Resend verification
-              </button>
-            )}
           </div>
 
           {message && (

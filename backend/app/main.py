@@ -408,7 +408,7 @@ def create_profile(
             detail="A profile already exists for this email"
         )
 
-    email_verified = 0
+    email_verified = 1
     auth_provider = "password"
     oauth_subject = None
 
@@ -472,9 +472,6 @@ def create_profile(
     db.add(new_profile)
     db.commit()
     db.refresh(new_profile)
-
-    if not email_verified:
-        send_verification_email(db, new_profile)
 
     return new_profile
 
@@ -1179,12 +1176,6 @@ def login(
         raise HTTPException(
             status_code=401,
             detail="Invalid email or password"
-        )
-
-    if int(user.email_verified or 0) != 1:
-        raise HTTPException(
-            status_code=403,
-            detail="Please verify your email before signing in"
         )
 
     access_token = create_access_token(
