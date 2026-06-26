@@ -4,7 +4,8 @@ from pydantic import BaseModel, Field
 class UserProfileCreate(BaseModel):
     name: str
     email: str
-    password: str
+    password: str | None = None
+    oauth_token: str | None = None
     age: int
     gender: str
     height_cm: float
@@ -61,6 +62,28 @@ class LoginRequest(BaseModel):
 class TokenResponse(BaseModel):
     access_token: str
     token_type: str
+
+
+class EmailRequest(BaseModel):
+    email: str
+
+
+class VerifyEmailRequest(BaseModel):
+    token: str
+
+
+class PasswordResetRequest(BaseModel):
+    token: str
+    new_password: str
+
+
+class OAuthStartResponse(BaseModel):
+    authorization_url: str
+
+
+class OAuthRegistrationResponse(BaseModel):
+    email: str
+    name: str | None = None
 
 
 class ProgressCheckInCreate(BaseModel):

@@ -1,8 +1,9 @@
 "use client";
 
-import { API_BASE_URL, apiUrl } from "@/lib/api";
-import { useState } from "react";
+import { apiUrl } from "@/lib/api";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
+import Link from "next/link";
 import Input from "@/components/Input";
 import Select from "@/components/Select";
 import FitBuddyLogo from "@/components/FitBuddyLogo";
@@ -31,6 +32,40 @@ export default function SignupPage() {
     injuries: "",
   });
   const [message, setMessage] = useState("");
+  const [oauthToken, setOauthToken] = useState("");
+  const [isGoogleLoading, setIsGoogleLoading] = useState(false);
+
+  useEffect(() => {
+    const token = new URLSearchParams(window.location.search).get("oauth_token");
+    if (!token) return;
+
+    setOauthToken(token);
+
+    async function loadOAuthProfile() {
+      try {
+        const response = await fetch(apiUrl(`/oauth/registration/${token}`));
+        const data = await response.json();
+
+        if (!response.ok) {
+          setMessage("Google signup link expired. Please start again.");
+          return;
+        }
+
+        setForm((current) => ({
+          ...current,
+          name: data.name || current.name,
+          email: data.email || current.email,
+          password: "",
+        }));
+        setMessage("Google verified. Complete your fitness details to create your profile.");
+      } catch (error) {
+        console.error("OAuth signup load error:", error);
+        setMessage("Could not load your Google signup details.");
+      }
+    }
+
+    loadOAuthProfile();
+  }, []);
 
   function handleChange(
     e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>
@@ -46,6 +81,8 @@ export default function SignupPage() {
 
     const payload = {
       ...form,
+      oauth_token: oauthToken || undefined,
+      password: oauthToken ? undefined : form.password,
       age: Number(form.age),
       height_cm: Number(form.height_cm),
       weight_kg: Number(form.weight_kg),
@@ -63,10 +100,35 @@ export default function SignupPage() {
     const data = await response.json();
 
     if (response.ok) {
-      window.localStorage.setItem("profile_id", String(data.id));
-      router.push("/dashboard");
+      if (oauthToken) {
+        router.push("/signin");
+      } else {
+        setMessage("Profile created. Check your email to verify your account before signing in.");
+      }
     } else {
-      setMessage("Signup failed. Please check your details and try again.");
+      setMessage(data.detail || "Signup failed. Please check your details and try again.");
+    }
+  }
+
+  async function handleGoogleSignup() {
+    setMessage("");
+    setIsGoogleLoading(true);
+
+    try {
+      const response = await fetch(apiUrl("/oauth/google/start"));
+      const data = await response.json();
+
+      if (!response.ok) {
+        setMessage(data.detail || "Google signup is not configured yet.");
+        return;
+      }
+
+      window.location.href = data.authorization_url;
+    } catch (error) {
+      console.error("Google signup error:", error);
+      setMessage("Could not start Google signup.");
+    } finally {
+      setIsGoogleLoading(false);
     }
   }
 
@@ -83,7 +145,7 @@ export default function SignupPage() {
           </h1>
           <p className="mt-3 max-w-2xl text-[#c5c9ac]">
             Sign up to get a personalized workout and diet plan tailored to your
-            goals.
+            goals. Password accounts require email verification.
           </p>
         </div>
 
@@ -105,13 +167,15 @@ export default function SignupPage() {
               onChange={handleChange}
               type="email"
             />
-            <Input
-              label="Password"
-              name="password"
-              value={form.password}
-              onChange={handleChange}
-              type="password"
-            />
+            {!oauthToken && (
+              <Input
+                label="Password"
+                name="password"
+                value={form.password}
+                onChange={handleChange}
+                type="password"
+              />
+            )}
             <Input
               label="Age"
               name="age"
@@ -200,14 +264,32 @@ export default function SignupPage() {
             type="submit"
             className="mt-8 w-full rounded-xl bg-[#caf300] px-6 py-4 text-lg font-black text-[#171e00] transition hover:bg-[#f97316] hover:text-white focus:outline-none focus:ring-2 focus:ring-[#f97316]/60"
           >
-            Sign Up
+            {oauthToken ? "Create Verified Profile" : "Sign Up"}
           </button>
+
+          {!oauthToken && (
+            <button
+              type="button"
+              onClick={handleGoogleSignup}
+              disabled={isGoogleLoading}
+              className="mt-4 w-full rounded-xl border border-white/10 bg-white/5 px-6 py-4 text-base font-black text-white transition hover:border-[#f97316]/50 hover:bg-[#f97316]/10 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {isGoogleLoading ? "Connecting..." : "Continue with Google"}
+            </button>
+          )}
 
           {message && (
             <div className="mt-6 rounded-2xl border border-rose-500/20 bg-rose-500/10 p-5 text-rose-100">
               {message}
             </div>
           )}
+
+          <p className="mt-6 text-center text-sm text-[#c5c9ac]">
+            Already have an account?{" "}
+            <Link href="/signin" className="font-black text-[#f97316] transition hover:text-white">
+              Sign in
+            </Link>
+          </p>
         </form>
       </section>
     </main>

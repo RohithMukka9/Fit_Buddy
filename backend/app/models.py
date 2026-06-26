@@ -15,6 +15,9 @@ class UserProfile(Base):
     name = Column(String, nullable=False)
     email = Column(String, unique=True, nullable=False)
     hashed_password = Column(String, nullable=False)
+    email_verified = Column(Integer, nullable=False, default=1)
+    auth_provider = Column(String, nullable=False, default="password")
+    oauth_subject = Column(String, nullable=True)
     age = Column(Integer, nullable=False)
     gender = Column(String, nullable=False)
     height_cm = Column(Float, nullable=False)
@@ -25,6 +28,19 @@ class UserProfile(Base):
     injuries = Column(String, nullable=True)
     experience_level = Column(String, nullable=False)
     workout_days = Column(Integer, nullable=False, default=3)
+
+
+class AuthToken(Base):
+    __tablename__ = "auth_tokens"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    profile_id = Column(Integer, ForeignKey("user_profiles.id"), nullable=True)
+    purpose = Column(String, nullable=False)
+    token_hash = Column(String, unique=True, nullable=False, index=True)
+    token_metadata = Column(Text, nullable=True)
+    expires_at = Column(String, nullable=False)
+    used_at = Column(String, nullable=True)
+    created_at = Column(String, nullable=False)
 
 
 class WeeklyCheckIn(Base):

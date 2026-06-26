@@ -1,6 +1,10 @@
+import json
 import os
+from urllib.parse import urlencode
 
-from fastapi import FastAPI, Depends, HTTPException, Header
+import requests
+from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import inspect, text
 
@@ -35,13 +39,24 @@ from app.services.auth_service import (
     hash_password,
     verify_password,
     create_access_token,
-    decode_access_token
+    decode_access_token,
+    expires_at_iso,
+    generate_secure_token,
+    hash_secure_token,
+    utcnow,
+    utcnow_iso,
 )
+from app.services.email_service import frontend_url, send_auth_email
 
 Base.metadata.create_all(bind=engine)
 
 def ensure_schema_columns():
     column_specs = {
+        "user_profiles": {
+            "email_verified": "INTEGER DEFAULT 1",
+            "auth_provider": "VARCHAR DEFAULT 'password'",
+            "oauth_subject": "VARCHAR",
+        },
         "progress_checkins": {
             "checkin_date": "VARCHAR",
         },
@@ -108,6 +123,104 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def create_auth_token(
+    db,
+    purpose,
+    profile_id=None,
+    expires_minutes=30,
+    metadata=None,
+):
+    token = generate_secure_token()
+    auth_token = models.AuthToken(
+        profile_id=profile_id,
+        purpose=purpose,
+        token_hash=hash_secure_token(token),
+        token_metadata=json.dumps(metadata or {}),
+        expires_at=expires_at_iso(expires_minutes),
+        created_at=utcnow_iso(),
+    )
+    db.add(auth_token)
+    db.commit()
+    return token
+
+
+def get_valid_auth_token(db, token, purpose):
+    if not token:
+        return None
+
+    auth_token = db.query(models.AuthToken).filter(
+        models.AuthToken.token_hash == hash_secure_token(token),
+        models.AuthToken.purpose == purpose,
+        models.AuthToken.used_at.is_(None),
+    ).first()
+
+    if not auth_token:
+        return None
+
+    try:
+        expires_at = datetime.fromisoformat(auth_token.expires_at)
+    except (TypeError, ValueError):
+        return None
+
+    if expires_at < utcnow():
+        return None
+
+    return auth_token
+
+
+def consume_auth_token(db, auth_token):
+    auth_token.used_at = utcnow_iso()
+    db.commit()
+
+
+def token_metadata(auth_token):
+    if not auth_token or not auth_token.token_metadata:
+        return {}
+
+    try:
+        return json.loads(auth_token.token_metadata)
+    except json.JSONDecodeError:
+        return {}
+
+
+def send_verification_email(db, profile):
+    token = create_auth_token(
+        db,
+        purpose="email_verification",
+        profile_id=profile.id,
+        expires_minutes=60 * 24,
+    )
+    link = frontend_url(f"/verify-email?token={token}")
+    body = (
+        f"Hi {profile.name},\n\n"
+        "Welcome to Fit Buddy. Verify your email to activate your account:\n\n"
+        f"{link}\n\n"
+        "This link expires in 24 hours."
+    )
+    send_auth_email(profile.email, "Verify your Fit Buddy email", body)
+
+
+def send_password_reset_email(db, profile):
+    token = create_auth_token(
+        db,
+        purpose="password_reset",
+        profile_id=profile.id,
+        expires_minutes=30,
+    )
+    link = frontend_url(f"/reset-password?token={token}")
+    body = (
+        f"Hi {profile.name},\n\n"
+        "Use this secure link to reset your Fit Buddy password:\n\n"
+        f"{link}\n\n"
+        "This link expires in 30 minutes. If you did not request it, ignore this email."
+    )
+    send_auth_email(profile.email, "Reset your Fit Buddy password", body)
+
+
+def frontend_redirect(path):
+    return RedirectResponse(url=frontend_url(path), status_code=302)
 
 
 def today_iso():
@@ -281,12 +394,66 @@ def create_profile(
     profile: schemas.UserProfileCreate,
     db: Session = Depends(get_db)
 ):
-    hashed_password = hash_password(profile.password)
-
     profile_data = profile.model_dump()
 
-    # Remove plain password before saving to database
-    profile_data.pop("password")
+    password = profile_data.pop("password", None)
+    oauth_token = profile_data.pop("oauth_token", None)
+
+    existing = db.query(models.UserProfile).filter(
+        models.UserProfile.email == profile_data.get("email")
+    ).first()
+    if existing:
+        raise HTTPException(
+            status_code=409,
+            detail="A profile already exists for this email"
+        )
+
+    email_verified = 0
+    auth_provider = "password"
+    oauth_subject = None
+
+    if oauth_token:
+        registration_token = get_valid_auth_token(
+            db,
+            oauth_token,
+            "oauth_registration",
+        )
+        if not registration_token:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid or expired OAuth signup token"
+            )
+
+        metadata = token_metadata(registration_token)
+        oauth_email = metadata.get("email")
+        if not oauth_email:
+            raise HTTPException(
+                status_code=400,
+                detail="OAuth signup token is missing email"
+            )
+
+        if profile_data.get("email") and profile_data["email"] != oauth_email:
+            raise HTTPException(
+                status_code=400,
+                detail="OAuth email does not match signup email"
+            )
+
+        profile_data["email"] = oauth_email
+        profile_data["name"] = profile_data.get("name") or metadata.get("name") or oauth_email
+        password = generate_secure_token()
+        email_verified = 1
+        auth_provider = "google"
+        oauth_subject = metadata.get("sub")
+        consume_auth_token(db, registration_token)
+
+    if not password:
+        raise HTTPException(
+            status_code=400,
+            detail="Password is required"
+        )
+
+    hashed_password = hash_password(password)
+
     profile_data["goal"] = normalize_goal(profile_data.get("goal"))
     profile_data["activity_level"] = normalize_level(profile_data.get("activity_level"))
     profile_data["experience_level"] = normalize_level(profile_data.get("experience_level"))
@@ -296,12 +463,18 @@ def create_profile(
 
     new_profile = models.UserProfile(
         **profile_data,
-        hashed_password=hashed_password
+        hashed_password=hashed_password,
+        email_verified=email_verified,
+        auth_provider=auth_provider,
+        oauth_subject=oauth_subject,
     )
 
     db.add(new_profile)
     db.commit()
     db.refresh(new_profile)
+
+    if not email_verified:
+        send_verification_email(db, new_profile)
 
     return new_profile
 
@@ -1008,6 +1181,12 @@ def login(
             detail="Invalid email or password"
         )
 
+    if int(user.email_verified or 0) != 1:
+        raise HTTPException(
+            status_code=403,
+            detail="Please verify your email before signing in"
+        )
+
     access_token = create_access_token(
         data={
             "sub": user.email,
@@ -1055,6 +1234,278 @@ def get_current_user(
         "activity_level": user.activity_level,
         "experience_level": user.experience_level,
         "workout_days": user.workout_days
+    }
+
+
+@app.post("/auth/verify-email")
+def verify_email(
+    request_data: schemas.VerifyEmailRequest,
+    db: Session = Depends(get_db),
+):
+    auth_token = get_valid_auth_token(
+        db,
+        request_data.token,
+        "email_verification",
+    )
+
+    if not auth_token:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or expired verification link"
+        )
+
+    user = db.query(models.UserProfile).filter(
+        models.UserProfile.id == auth_token.profile_id
+    ).first()
+
+    if not user:
+        raise HTTPException(
+            status_code=404,
+            detail="Profile not found"
+        )
+
+    user.email_verified = 1
+    consume_auth_token(db, auth_token)
+    db.commit()
+
+    return {"message": "Email verified successfully"}
+
+
+@app.post("/auth/resend-verification")
+def resend_verification(
+    request_data: schemas.EmailRequest,
+    db: Session = Depends(get_db),
+):
+    user = db.query(models.UserProfile).filter(
+        models.UserProfile.email == request_data.email
+    ).first()
+
+    if user and int(user.email_verified or 0) != 1:
+        send_verification_email(db, user)
+
+    return {
+        "message": "If this email needs verification, a new link has been sent."
+    }
+
+
+@app.post("/auth/forgot-password")
+def forgot_password(
+    request_data: schemas.EmailRequest,
+    db: Session = Depends(get_db),
+):
+    user = db.query(models.UserProfile).filter(
+        models.UserProfile.email == request_data.email
+    ).first()
+
+    if user:
+        send_password_reset_email(db, user)
+
+    return {
+        "message": "If an account exists for this email, a reset link has been sent."
+    }
+
+
+@app.post("/auth/reset-password")
+def reset_password(
+    request_data: schemas.PasswordResetRequest,
+    db: Session = Depends(get_db),
+):
+    if len(request_data.new_password) < 8:
+        raise HTTPException(
+            status_code=400,
+            detail="Password must be at least 8 characters"
+        )
+
+    auth_token = get_valid_auth_token(
+        db,
+        request_data.token,
+        "password_reset",
+    )
+
+    if not auth_token:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or expired reset link"
+        )
+
+    user = db.query(models.UserProfile).filter(
+        models.UserProfile.id == auth_token.profile_id
+    ).first()
+
+    if not user:
+        raise HTTPException(
+            status_code=404,
+            detail="Profile not found"
+        )
+
+    user.hashed_password = hash_password(request_data.new_password)
+    user.email_verified = 1
+    consume_auth_token(db, auth_token)
+    db.commit()
+
+    return {"message": "Password reset successfully"}
+
+
+@app.get("/oauth/google/start", response_model=schemas.OAuthStartResponse)
+def google_oauth_start(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    client_id = os.getenv("GOOGLE_CLIENT_ID")
+    client_secret = os.getenv("GOOGLE_CLIENT_SECRET")
+
+    if not client_id or not client_secret:
+        raise HTTPException(
+            status_code=503,
+            detail="Google OAuth is not configured"
+        )
+
+    redirect_uri = os.getenv(
+        "GOOGLE_REDIRECT_URI",
+        str(request.url_for("google_oauth_callback")),
+    )
+    state = create_auth_token(
+        db,
+        purpose="oauth_state",
+        expires_minutes=10,
+    )
+
+    query = urlencode({
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": "openid email profile",
+        "state": state,
+        "access_type": "offline",
+        "prompt": "select_account",
+    })
+
+    return {
+        "authorization_url": (
+            "https://accounts.google.com/o/oauth2/v2/auth?"
+            f"{query}"
+        )
+    }
+
+
+@app.get("/oauth/google/callback")
+def google_oauth_callback(
+    request: Request,
+    code: str | None = None,
+    state: str | None = None,
+    db: Session = Depends(get_db),
+):
+    state_token = get_valid_auth_token(db, state, "oauth_state")
+    if not state_token or not code:
+        return frontend_redirect("/signin?auth_error=invalid_google_state")
+
+    consume_auth_token(db, state_token)
+
+    client_id = os.getenv("GOOGLE_CLIENT_ID")
+    client_secret = os.getenv("GOOGLE_CLIENT_SECRET")
+    redirect_uri = os.getenv(
+        "GOOGLE_REDIRECT_URI",
+        str(request.url_for("google_oauth_callback")),
+    )
+
+    if not client_id or not client_secret:
+        return frontend_redirect("/signin?auth_error=google_not_configured")
+
+    token_response = requests.post(
+        "https://oauth2.googleapis.com/token",
+        data={
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "code": code,
+            "grant_type": "authorization_code",
+            "redirect_uri": redirect_uri,
+        },
+        timeout=15,
+    )
+
+    if not token_response.ok:
+        return frontend_redirect("/signin?auth_error=google_token_failed")
+
+    google_token = token_response.json().get("access_token")
+    user_response = requests.get(
+        "https://www.googleapis.com/oauth2/v3/userinfo",
+        headers={"Authorization": f"Bearer {google_token}"},
+        timeout=15,
+    )
+
+    if not user_response.ok:
+        return frontend_redirect("/signin?auth_error=google_profile_failed")
+
+    google_user = user_response.json()
+    email = google_user.get("email")
+    email_verified = google_user.get("email_verified")
+    google_subject = google_user.get("sub")
+    name = google_user.get("name")
+
+    if not email or not email_verified:
+        return frontend_redirect("/signin?auth_error=google_email_unverified")
+
+    user = db.query(models.UserProfile).filter(
+        models.UserProfile.email == email
+    ).first()
+
+    if user:
+        user.email_verified = 1
+        user.oauth_subject = google_subject
+        if user.auth_provider == "password":
+            user.auth_provider = "password,google"
+        db.commit()
+
+        access_token = create_access_token(
+            data={
+                "sub": user.email,
+                "user_id": user.id,
+            }
+        )
+        query = urlencode({
+            "token": access_token,
+            "profile_id": user.id,
+        })
+        return frontend_redirect(f"/auth/oauth-callback?{query}")
+
+    registration_token = create_auth_token(
+        db,
+        purpose="oauth_registration",
+        expires_minutes=30,
+        metadata={
+            "email": email,
+            "name": name,
+            "sub": google_subject,
+        },
+    )
+
+    return frontend_redirect(f"/signup?oauth_token={registration_token}")
+
+
+@app.get(
+    "/oauth/registration/{token}",
+    response_model=schemas.OAuthRegistrationResponse,
+)
+def get_oauth_registration(
+    token: str,
+    db: Session = Depends(get_db),
+):
+    auth_token = get_valid_auth_token(
+        db,
+        token,
+        "oauth_registration",
+    )
+
+    if not auth_token:
+        raise HTTPException(
+            status_code=404,
+            detail="OAuth registration token not found"
+        )
+
+    metadata = token_metadata(auth_token)
+    return {
+        "email": metadata.get("email", ""),
+        "name": metadata.get("name"),
     }
 
 

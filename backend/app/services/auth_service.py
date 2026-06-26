@@ -1,3 +1,6 @@
+import hashlib
+import os
+import secrets
 from datetime import datetime, timedelta, timezone
 
 from jose import jwt
@@ -6,7 +9,7 @@ from passlib.context import CryptContext
 from jose import JWTError
 
 
-SECRET_KEY = "virtual_gym_secret_key"
+SECRET_KEY = os.getenv("AUTH_SECRET_KEY", "virtual_gym_secret_key")
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = 60 * 24
 
@@ -62,3 +65,23 @@ def decode_access_token(token: str):
         return payload
     except JWTError:
         return None
+
+
+def generate_secure_token():
+    return secrets.token_urlsafe(32)
+
+
+def hash_secure_token(token: str):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def utcnow():
+    return datetime.now(timezone.utc)
+
+
+def utcnow_iso():
+    return utcnow().isoformat()
+
+
+def expires_at_iso(minutes: int):
+    return (utcnow() + timedelta(minutes=minutes)).isoformat()

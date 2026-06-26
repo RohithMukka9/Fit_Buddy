@@ -1,7 +1,7 @@
 "use client";
 
 import { API_BASE_URL, apiUrl } from "@/lib/api";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import Input from "@/components/Input";
@@ -16,12 +16,30 @@ export default function SignInPage() {
   });
 
   const [message, setMessage] = useState("");
+  const [needsVerification, setNeedsVerification] = useState(false);
+  const [isGoogleLoading, setIsGoogleLoading] = useState(false);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const authError = params.get("auth_error");
+    const reset = params.get("reset");
+
+    if (reset === "success") {
+      setMessage("Password reset successfully. You can sign in now.");
+      return;
+    }
+
+    if (authError) {
+      setMessage("Google sign in could not be completed. Please try again.");
+    }
+  }, []);
 
   function handleChange(e: React.ChangeEvent<HTMLInputElement>) {
     setForm({
       ...form,
       [e.target.name]: e.target.value,
     });
+    setNeedsVerification(false);
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -41,7 +59,12 @@ export default function SignInPage() {
       const loginData = await loginResponse.json();
 
       if (!loginResponse.ok) {
-        setMessage("Invalid email or password.");
+        if (loginResponse.status === 403) {
+          setNeedsVerification(true);
+          setMessage("Please verify your email before signing in.");
+        } else {
+          setMessage(loginData.detail || "Invalid email or password.");
+        }
         return;
       }
 
@@ -65,6 +88,45 @@ export default function SignInPage() {
       console.error("Sign in error:", error);
       setMessage("Could not reach the backend. Make sure FastAPI is running on port 8000.");
     }
+  }
+
+  async function handleGoogleSignIn() {
+    setMessage("");
+    setIsGoogleLoading(true);
+
+    try {
+      const response = await fetch(apiUrl("/oauth/google/start"));
+      const data = await response.json();
+
+      if (!response.ok) {
+        setMessage(data.detail || "Google sign in is not configured yet.");
+        return;
+      }
+
+      window.location.href = data.authorization_url;
+    } catch (error) {
+      console.error("Google sign in error:", error);
+      setMessage("Could not start Google sign in.");
+    } finally {
+      setIsGoogleLoading(false);
+    }
+  }
+
+  async function resendVerification() {
+    if (!form.email) {
+      setMessage("Enter your email first, then request a new verification link.");
+      return;
+    }
+
+    const response = await fetch(apiUrl("/auth/resend-verification"), {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ email: form.email }),
+    });
+    const data = await response.json();
+    setMessage(data.message || "If needed, a new verification link has been sent.");
   }
 
   return (
@@ -122,6 +184,30 @@ export default function SignInPage() {
           >
             Sign In
           </button>
+
+          <button
+            type="button"
+            onClick={handleGoogleSignIn}
+            disabled={isGoogleLoading}
+            className="mt-4 w-full rounded-xl border border-white/10 bg-white/5 px-6 py-4 text-base font-black text-white transition hover:border-[#f97316]/50 hover:bg-[#f97316]/10 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {isGoogleLoading ? "Connecting..." : "Continue with Google"}
+          </button>
+
+          <div className="mt-4 flex items-center justify-between text-sm">
+            <Link href="/forgot-password" className="font-bold text-[#c5c9ac] transition hover:text-[#f97316]">
+              Forgot password?
+            </Link>
+            {needsVerification && (
+              <button
+                type="button"
+                onClick={resendVerification}
+                className="font-bold text-[#f97316] transition hover:text-white"
+              >
+                Resend verification
+              </button>
+            )}
+          </div>
 
           {message && (
             <p className="mt-5 rounded-xl border border-red-400/30 bg-red-500/10 p-4 text-sm text-red-200">
