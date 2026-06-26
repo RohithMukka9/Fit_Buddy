@@ -1,6 +1,6 @@
 "use client";
 
-import { API_BASE_URL, apiUrl } from "@/lib/api";
+import { apiUrl } from "@/lib/api";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import AppRail from "@/components/AppRail";
 

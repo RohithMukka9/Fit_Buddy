@@ -1,6 +1,6 @@
 "use client";
 
-import { API_BASE_URL, apiUrl } from "@/lib/api";
+import { apiUrl } from "@/lib/api";
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import AppRail from "@/components/AppRail";
@@ -54,7 +54,7 @@ export default function DietPage() {
       }
 
       try {
-        const meResponse = await fetch(`${API_BASE_URL}/me?token=${token}`);
+        const meResponse = await fetch(apiUrl(`/me?token=${token}`));
 
         if (!meResponse.ok) {
           localStorage.removeItem("token");
@@ -68,8 +68,8 @@ export default function DietPage() {
         setProfileId(meData.id);
 
         const [reportResponse, nutritionResponse] = await Promise.all([
-          fetch(`${API_BASE_URL}/trainer-report/${meData.id}`),
-          fetch(`${API_BASE_URL}/nutrition-logs/${meData.id}?date=${today}`),
+          fetch(apiUrl(`/trainer-report/${meData.id}`)),
+          fetch(apiUrl(`/nutrition-logs/${meData.id}?date=${today}`)),
         ]);
 
         const reportData = await reportResponse.json();
@@ -95,7 +95,7 @@ export default function DietPage() {
     if (!nextProfileId) return;
 
     const response = await fetch(
-      `${API_BASE_URL}/nutrition-logs/${nextProfileId}?date=${today}`,
+      apiUrl(`/nutrition-logs/${nextProfileId}?date=${today}`),
     );
 
     if (response.ok) {

@@ -1,6 +1,6 @@
 "use client";
 
-import { API_BASE_URL, apiUrl } from "@/lib/api";
+import { apiUrl } from "@/lib/api";
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import AppRail from "@/components/AppRail";
@@ -35,7 +35,7 @@ export default function TrainerDashboard({
 
     async function loadDashboardSummary() {
       const response = await fetch(
-        `${API_BASE_URL}/dashboard-summary/${profileId}?period_days=${periodDays}`,
+        apiUrl(`/dashboard-summary/${profileId}?period_days=${periodDays}`),
       );
 
       if (response.ok) {

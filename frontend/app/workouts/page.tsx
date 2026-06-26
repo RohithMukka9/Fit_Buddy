@@ -1,6 +1,6 @@
 "use client";
 
-import { API_BASE_URL, apiUrl } from "@/lib/api";
+import { apiUrl } from "@/lib/api";
 import { useEffect, useState, type ChangeEvent } from "react";
 import { useRouter } from "next/navigation";
 import AppRail from "@/components/AppRail";
@@ -41,7 +41,7 @@ export default function WorkoutsPage() {
 
       try {
         setError("");
-        const meResponse = await fetch(`${API_BASE_URL}/me?token=${token}`);
+        const meResponse = await fetch(apiUrl(`/me?token=${token}`));
 
         if (!meResponse.ok) {
           localStorage.removeItem("token");
@@ -55,7 +55,7 @@ export default function WorkoutsPage() {
         setProfileId(meData.id);
 
         const reportResponse = await fetch(
-          `${API_BASE_URL}/trainer-report/${meData.id}`,
+          apiUrl(`/trainer-report/${meData.id}`),
         );
 
         if (!reportResponse.ok) {
@@ -66,7 +66,7 @@ export default function WorkoutsPage() {
         setWorkoutPlan(reportData.workout_plan);
 
         const sessionsResponse = await fetch(
-          `${API_BASE_URL}/workout-sessions/${meData.id}`,
+          apiUrl(`/workout-sessions/${meData.id}`),
         );
 
         if (sessionsResponse.ok) {
@@ -131,7 +131,7 @@ export default function WorkoutsPage() {
     if (!storedProfileId) return;
 
     const response = await fetch(
-      `${API_BASE_URL}/workout-plan/${storedProfileId}?location=${selectedLocation}`,
+      apiUrl(`/workout-plan/${storedProfileId}?location=${selectedLocation}`),
     );
     const data = await response.json();
     const nextPlan = data?.workout_plan || data;

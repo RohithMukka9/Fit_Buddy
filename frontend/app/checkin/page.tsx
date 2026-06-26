@@ -1,6 +1,6 @@
 "use client";
 
-import { API_BASE_URL, apiUrl } from "@/lib/api";
+import { apiUrl } from "@/lib/api";
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
 import AppRail from "@/components/AppRail";
@@ -63,7 +63,7 @@ export default function CheckInPage() {
 
       try {
         const meResponse = await fetch(
-          `${API_BASE_URL}/me?token=${token}`,
+          apiUrl(`/me?token=${token}`),
         );
 
         if (!meResponse.ok) {
@@ -79,8 +79,8 @@ export default function CheckInPage() {
         localStorage.setItem("profile_id", String(meData.id));
 
         const [reportResponse, checkinsResponse] = await Promise.all([
-          fetch(`${API_BASE_URL}/trainer-report/${meData.id}`),
-          fetch(`${API_BASE_URL}/checkins/${meData.id}`),
+          fetch(apiUrl(`/trainer-report/${meData.id}`)),
+          fetch(apiUrl(`/checkins/${meData.id}`)),
         ]);
 
         if (reportResponse.ok) {

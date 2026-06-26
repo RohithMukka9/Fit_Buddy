@@ -1,4 +1,4 @@
-import { API_BASE_URL, apiUrl } from "@/lib/api";
+import { apiUrl } from "@/lib/api";
 import { useState } from 'react'
 
 type Exercise = {
@@ -47,7 +47,7 @@ export default function WorkoutTracker({ profileId, day, location }: { profileId
 
   async function toggleComplete(log: any, completed: boolean) {
     try {
-      const res = await fetch(`${API_BASE_URL}/exercise-logs/${log.id}`, {
+      const res = await fetch(apiUrl(`/exercise-logs/${log.id}`), {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ completed })
       })
       const data = await res.json()
@@ -65,7 +65,7 @@ export default function WorkoutTracker({ profileId, day, location }: { profileId
   async function finishWorkout() {
     if (!sessionId) return
     try {
-      const res = await fetch(`${API_BASE_URL}/workout-sessions/${sessionId}/complete`, { method: 'PUT' })
+      const res = await fetch(apiUrl(`/workout-sessions/${sessionId}/complete`), { method: 'PUT' })
       const data = await res.json()
       if (res.ok) {
         alert('Workout completed')

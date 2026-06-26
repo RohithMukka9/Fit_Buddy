@@ -1,6 +1,6 @@
 "use client";
 
-import { API_BASE_URL, apiUrl } from "@/lib/api";
+import { apiUrl } from "@/lib/api";
 import { useRouter } from "next/navigation";
 import {
   useEffect,
@@ -95,7 +95,7 @@ export default function ProfilePage() {
 
       try {
         const meResponse = await fetch(
-          `${API_BASE_URL}/me?token=${token}`,
+          apiUrl(`/me?token=${token}`),
         );
 
         if (!meResponse.ok) {
@@ -110,7 +110,7 @@ export default function ProfilePage() {
         localStorage.setItem("profile_id", String(meData.id));
 
         const reportResponse = await fetch(
-          `${API_BASE_URL}/trainer-report/${meData.id}`,
+          apiUrl(`/trainer-report/${meData.id}`),
         );
 
         if (!reportResponse.ok) {
@@ -167,7 +167,7 @@ export default function ProfilePage() {
 
     try {
       const response = await fetch(
-        `${API_BASE_URL}/profiles/${userData.id}`,
+        apiUrl(`/profiles/${userData.id}`),
         {
           method: "PUT",
           headers: {

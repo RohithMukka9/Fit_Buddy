@@ -1,6 +1,6 @@
 "use client";
 
-import { API_BASE_URL, apiUrl } from "@/lib/api";
+import { apiUrl } from "@/lib/api";
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
@@ -71,7 +71,7 @@ export default function SignInPage() {
       localStorage.setItem("token", loginData.access_token);
 
       const meResponse = await fetch(
-        `${API_BASE_URL}/me?token=${loginData.access_token}`
+        apiUrl(`/me?token=${loginData.access_token}`)
       );
 
       if (!meResponse.ok) {

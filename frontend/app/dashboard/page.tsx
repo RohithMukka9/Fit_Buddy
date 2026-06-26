@@ -1,6 +1,6 @@
 "use client";
 
-import { API_BASE_URL, apiUrl } from "@/lib/api";
+import { apiUrl } from "@/lib/api";
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import TrainerDashboard from "@/components/TrainerDashboard";
@@ -22,7 +22,7 @@ export default function DashboardPage() {
       }
 
       const meResponse = await fetch(
-        `${API_BASE_URL}/me?token=${token}`
+        apiUrl(`/me?token=${token}`)
       );
 
       if (!meResponse.ok) {
@@ -38,7 +38,7 @@ export default function DashboardPage() {
       setProfileId(meData.id);
 
       const reportResponse = await fetch(
-        `${API_BASE_URL}/trainer-report/${meData.id}`
+        apiUrl(`/trainer-report/${meData.id}`)
       );
 
       const reportData = await reportResponse.json();
@@ -47,7 +47,7 @@ export default function DashboardPage() {
       setLoading(false);
 
       const checkinsResponse = await fetch(
-        `${API_BASE_URL}/checkins/${meData.id}`,
+        apiUrl(`/checkins/${meData.id}`),
       );
 
       const checkinsData = await checkinsResponse.json();
