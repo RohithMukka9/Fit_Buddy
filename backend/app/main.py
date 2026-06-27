@@ -1,9 +1,13 @@
+import csv
+import io
 import json
 import os
+import re
+import zipfile
 from urllib.parse import urlencode
 
 import requests
-from fastapi import FastAPI, Depends, HTTPException, Request
+from fastapi import FastAPI, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import RedirectResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import inspect, text
@@ -384,6 +388,304 @@ def workout_summary_for_date(db, profile_id, log_date):
         "completed_exercises": completed,
         "percent": clamp_percent((completed / max(planned, 1)) * 100) if planned else 0,
     }
+
+
+def normalize_upload_key(value):
+    return re.sub(r"[^a-z0-9]+", " ", str(value or "").lower()).strip()
+
+
+def safe_float(value):
+    if value is None:
+        return None
+
+    if isinstance(value, (int, float)):
+        return float(value)
+
+    text_value = str(value).strip()
+    if not text_value or text_value.lower() in {"nan", "none", "null", "--"}:
+        return None
+
+    match = re.search(r"-?\d+(\.\d+)?", text_value.replace(",", ""))
+    if not match:
+        return None
+
+    return float(match.group(0))
+
+
+def average_metric(values):
+    clean_values = [
+        value
+        for value in values
+        if value is not None
+    ]
+
+    if not clean_values:
+        return None
+
+    return round(sum(clean_values) / len(clean_values), 1)
+
+
+def row_metric_value(row, aliases):
+    normalized_items = [
+        (normalize_upload_key(key), value)
+        for key, value in row.items()
+    ]
+
+    for alias in aliases:
+        normalized_alias = normalize_upload_key(alias)
+        for key, value in normalized_items:
+            if key == normalized_alias or normalized_alias in key:
+                parsed_value = safe_float(value)
+                if parsed_value is not None:
+                    return parsed_value
+
+    return None
+
+
+def collect_json_records(data):
+    if isinstance(data, list):
+        records = []
+        for item in data:
+            records.extend(collect_json_records(item))
+        return records
+
+    if isinstance(data, dict):
+        if all(
+            not isinstance(value, (dict, list))
+            for value in data.values()
+        ):
+            return [data]
+
+        records = []
+        for value in data.values():
+            records.extend(collect_json_records(value))
+        return records
+
+    return []
+
+
+def parse_csv_upload(content):
+    text_content = content.decode("utf-8-sig", errors="ignore")
+    reader = csv.DictReader(io.StringIO(text_content))
+
+    return [
+        row
+        for row in reader
+        if any(str(value or "").strip() for value in row.values())
+    ]
+
+
+def parse_json_upload(content):
+    try:
+        payload = json.loads(content.decode("utf-8-sig", errors="ignore"))
+    except json.JSONDecodeError as exc:
+        raise ValueError("The JSON export could not be parsed.") from exc
+
+    return collect_json_records(payload)
+
+
+def parse_whoop_upload(filename, content):
+    lower_filename = (filename or "").lower()
+
+    if lower_filename.endswith(".zip"):
+        records = []
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            for member_name in archive.namelist():
+                lower_member = member_name.lower()
+                if lower_member.endswith("/"):
+                    continue
+
+                member_content = archive.read(member_name)
+                if lower_member.endswith(".csv"):
+                    records.extend(parse_csv_upload(member_content))
+                elif lower_member.endswith(".json"):
+                    records.extend(parse_json_upload(member_content))
+
+        return records
+
+    if lower_filename.endswith(".json"):
+        return parse_json_upload(content)
+
+    return parse_csv_upload(content)
+
+
+def metric_values(rows, aliases):
+    return [
+        row_metric_value(row, aliases)
+        for row in rows
+    ]
+
+
+def percent_score(value):
+    if value is None:
+        return None
+
+    return clamp_percent(value)
+
+
+def whoop_metrics_from_rows(rows):
+    recovery_score = percent_score(average_metric(metric_values(rows, [
+        "recovery score",
+        "recovery %",
+        "recovery_score",
+        "recovery",
+    ])))
+    sleep_score = percent_score(average_metric(metric_values(rows, [
+        "sleep performance",
+        "sleep performance %",
+        "sleep score",
+        "sleep",
+    ])))
+
+    strain_average = average_metric(metric_values(rows, [
+        "day strain",
+        "strain score",
+        "strain",
+    ]))
+    strain_score = None
+    if strain_average is not None:
+        strain_score = clamp_percent(
+            (strain_average / 21) * 100
+            if strain_average <= 21
+            else strain_average
+        )
+
+    hrv_avg = average_metric(metric_values(rows, [
+        "hrv",
+        "hrv ms",
+        "heart rate variability",
+    ]))
+    resting_hr_avg = average_metric(metric_values(rows, [
+        "resting heart rate",
+        "resting hr",
+        "rhr",
+    ]))
+
+    activity_rows = 0
+    for row in rows:
+        joined_keys = " ".join(normalize_upload_key(key) for key in row.keys())
+        strain_value = row_metric_value(row, ["day strain", "strain score", "strain"])
+        has_activity_column = any(
+            term in joined_keys
+            for term in ["activity", "workout", "sport"]
+        )
+
+        if has_activity_column or (strain_value is not None and strain_value > 0):
+            activity_rows += 1
+
+    readiness_inputs = [
+        score
+        for score in [recovery_score, sleep_score, strain_score]
+        if score is not None
+    ]
+    readiness_score = (
+        round(sum(readiness_inputs) / len(readiness_inputs))
+        if readiness_inputs
+        else None
+    )
+
+    return {
+        "readiness_score": readiness_score,
+        "recovery_score": recovery_score,
+        "strain_score": strain_score,
+        "sleep_score": sleep_score,
+        "hrv_avg": hrv_avg,
+        "resting_hr_avg": resting_hr_avg,
+        "activity_rows_detected": activity_rows,
+    }
+
+
+def fit_buddy_consistency_metrics(db, profile, period_days=30):
+    targets = build_targets(profile, db)["nutrition_targets"]
+    end_date = datetime.utcnow().date()
+    start_date = end_date - timedelta(days=period_days - 1)
+
+    completed_workout_days = 0
+    workout_day_scores = []
+    diet_day_scores = []
+    logged_diet_days = 0
+
+    for index in range(period_days):
+        date_key = (start_date + timedelta(days=index)).isoformat()
+        workout_summary = workout_summary_for_date(db, profile.id, date_key)
+
+        if workout_summary["planned_exercises"] > 0:
+            workout_day_scores.append(workout_summary["percent"])
+
+        if workout_summary["completed_exercises"] > 0:
+            completed_workout_days += 1
+
+        nutrition_summary = nutrition_summary_for_date(
+            db,
+            profile.id,
+            date_key,
+            targets,
+        )
+
+        if nutrition_summary["logs"]:
+            logged_diet_days += 1
+            diet_day_scores.append(
+                diet_score_from_summary(nutrition_summary, targets)
+            )
+
+    target_workout_days = max(
+        1,
+        round((profile.workout_days or 3) * period_days / 7),
+    )
+    schedule_consistency = clamp_percent(
+        (completed_workout_days / target_workout_days) * 100
+    )
+    exercise_completion_average = average_metric(workout_day_scores) or 0
+    workout_consistency = round(
+        (schedule_consistency + exercise_completion_average) / 2
+        if workout_day_scores
+        else schedule_consistency
+    )
+    diet_consistency = round(average_metric(diet_day_scores) or 0)
+
+    return {
+        "workout_consistency": workout_consistency,
+        "diet_consistency": diet_consistency,
+        "completed_workout_days": completed_workout_days,
+        "target_workout_days": target_workout_days,
+        "logged_diet_days": logged_diet_days,
+    }
+
+
+def build_whoop_recommendations(whoop, fit_buddy):
+    recommendations = []
+
+    if whoop["readiness_score"] is None:
+        recommendations.append(
+            "No recognized Whoop recovery metrics were found; export daily recovery, sleep, and strain when possible."
+        )
+    elif whoop["readiness_score"] < 60:
+        recommendations.append(
+            "Recovery is trending low; reduce training intensity and prioritize sleep before heavy sessions."
+        )
+
+    if fit_buddy["workout_consistency"] < 70:
+        recommendations.append(
+            "Workout consistency can improve; keep checking each completed exercise so progress reflects real work."
+        )
+
+    if fit_buddy["diet_consistency"] < 70:
+        recommendations.append(
+            "Diet adherence is below target; log planned meals or custom intake to make the nutrition score accurate."
+        )
+
+    if whoop["sleep_score"] is not None and whoop["sleep_score"] < 75:
+        recommendations.append(
+            "Sleep is the biggest recovery lever here; aim for a steadier bedtime and complete sleep window."
+        )
+
+    if not recommendations:
+        recommendations.append(
+            "Strong consistency. Keep the plan steady and use recovery dips as a cue to adjust intensity."
+        )
+
+    return recommendations
+
 
 @app.get("/")
 def home():
@@ -1149,6 +1451,88 @@ def get_dashboard_summary(
             "workout": "Completed exercises divided by exercises logged in completed workout sessions for today.",
             "combined_progress": "Average of daily workout completion percent and diet adherence score.",
         },
+    }
+
+
+@app.post("/whoop/analyze")
+async def analyze_whoop_export(
+    profile_id: int = Form(...),
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    profile = db.query(models.UserProfile).filter(
+        models.UserProfile.id == profile_id
+    ).first()
+
+    if not profile:
+        raise HTTPException(status_code=404, detail="Profile not found")
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(
+            status_code=400,
+            detail="Upload a non-empty Whoop export file.",
+        )
+
+    try:
+        rows = parse_whoop_upload(file.filename or "whoop-export.csv", content)
+    except (ValueError, zipfile.BadZipFile) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc) or "The Whoop export could not be parsed.",
+        ) from exc
+
+    if not rows:
+        raise HTTPException(
+            status_code=400,
+            detail="No rows were found in the Whoop export.",
+        )
+
+    columns_detected = sorted({
+        str(column)
+        for row in rows
+        for column in row.keys()
+        if column
+    })
+    whoop = whoop_metrics_from_rows(rows)
+    fit_buddy = fit_buddy_consistency_metrics(db, profile)
+    score_inputs = [
+        value
+        for value in [
+            whoop["readiness_score"],
+            fit_buddy["workout_consistency"],
+            fit_buddy["diet_consistency"],
+        ]
+        if value is not None
+    ]
+    overall_score = (
+        round(sum(score_inputs) / len(score_inputs))
+        if score_inputs
+        else 0
+    )
+
+    summary = (
+        f"Your 30-day Fit Buddy score is {overall_score}/100. "
+        f"Workout consistency is {fit_buddy['workout_consistency']}% and "
+        f"diet consistency is {fit_buddy['diet_consistency']}%."
+    )
+
+    if whoop["readiness_score"] is not None:
+        summary += f" Whoop readiness averaged {whoop['readiness_score']}%."
+
+    return {
+        "profile_id": profile.id,
+        "period_days": 30,
+        "source": {
+            "filename": file.filename,
+            "rows_analyzed": len(rows),
+            "columns_detected": columns_detected[:40],
+        },
+        "whoop": whoop,
+        "fit_buddy": fit_buddy,
+        "overall_score": overall_score,
+        "summary": summary,
+        "recommendations": build_whoop_recommendations(whoop, fit_buddy),
     }
 
 

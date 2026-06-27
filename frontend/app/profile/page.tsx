@@ -4,6 +4,7 @@ import { apiUrl } from "@/lib/api";
 import { useRouter } from "next/navigation";
 import {
   useEffect,
+  useRef,
   useState,
   type ChangeEvent,
   type FormEvent,
@@ -61,8 +62,36 @@ type FormState = {
   workout_days: string;
 };
 
+type WhoopAnalysis = {
+  source: {
+    filename: string;
+    rows_analyzed: number;
+    columns_detected: string[];
+  };
+  whoop: {
+    readiness_score: number | null;
+    recovery_score: number | null;
+    strain_score: number | null;
+    sleep_score: number | null;
+    hrv_avg: number | null;
+    resting_hr_avg: number | null;
+    activity_rows_detected: number;
+  };
+  fit_buddy: {
+    workout_consistency: number;
+    diet_consistency: number;
+    completed_workout_days: number;
+    target_workout_days: number;
+    logged_diet_days: number;
+  };
+  overall_score: number;
+  summary: string;
+  recommendations: string[];
+};
+
 export default function ProfilePage() {
   const router = useRouter();
+  const editorRef = useRef<HTMLFormElement | null>(null);
   const [userData, setUserData] = useState<UserData | null>(null);
   const [profile, setProfile] = useState<ProfileData | null>(null);
   const [streak, setStreak] = useState(0);
@@ -83,6 +112,9 @@ export default function ProfilePage() {
   const [saving, setSaving] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [message, setMessage] = useState("");
+  const [whoopFile, setWhoopFile] = useState<File | null>(null);
+  const [whoopLoading, setWhoopLoading] = useState(false);
+  const [whoopAnalysis, setWhoopAnalysis] = useState<WhoopAnalysis | null>(null);
 
   useEffect(() => {
     async function loadUserProfile() {
@@ -155,6 +187,20 @@ export default function ProfilePage() {
     }));
   }
 
+  function scrollToEditor() {
+    window.setTimeout(() => {
+      editorRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "start",
+      });
+    }, 0);
+  }
+
+  function openEditor() {
+    setIsEditing(true);
+    scrollToEditor();
+  }
+
   async function handleSave(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
 
@@ -216,6 +262,45 @@ export default function ProfilePage() {
       setMessage("Failed to update profile. Please try again.");
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleWhoopAnalyze(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    if (!userData || !whoopFile) {
+      setMessage("Choose your Whoop export file first.");
+      return;
+    }
+
+    setWhoopLoading(true);
+    setMessage("");
+
+    try {
+      const formData = new FormData();
+      formData.append("profile_id", String(userData.id));
+      formData.append("file", whoopFile);
+
+      const response = await fetch(apiUrl("/whoop/analyze"), {
+        method: "POST",
+        body: formData,
+      });
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.detail || "Failed to analyze Whoop export");
+      }
+
+      setWhoopAnalysis(data as WhoopAnalysis);
+    } catch (error) {
+      console.error("Error analyzing Whoop export:", error);
+      setMessage(
+        error instanceof Error
+          ? error.message
+          : "Failed to analyze Whoop export. Please try again.",
+      );
+    } finally {
+      setWhoopLoading(false);
     }
   }
 
@@ -286,7 +371,14 @@ export default function ProfilePage() {
 
               <button
                 type="button"
-                onClick={() => setIsEditing((current) => !current)}
+                onClick={() => {
+                  if (isEditing) {
+                    setIsEditing(false);
+                    return;
+                  }
+
+                  openEditor();
+                }}
                 className="flex items-center gap-2 rounded-lg bg-white px-6 py-3 text-sm font-bold text-[#0a0a0a] transition hover:bg-[#f97316] hover:text-white"
               >
                 <span className="material-symbols-outlined text-base">edit</span>
@@ -309,6 +401,7 @@ export default function ProfilePage() {
 
           {isEditing && (
             <form
+              ref={editorRef}
               onSubmit={handleSave}
               className="mt-6 rounded-xl border border-[#caf300]/20 bg-[#121212]/70 p-6 shadow-2xl backdrop-blur-xl"
             >
@@ -407,21 +500,21 @@ export default function ProfilePage() {
           )}
 
           <div className="mt-6 grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
-            <ProfileCard title="Personal Info" icon="edit" onEdit={() => setIsEditing(true)}>
+            <ProfileCard title="Personal Info" icon="edit" onEdit={openEditor}>
               <InfoRow icon="calendar_today" label="Age" value={`${profile.age} yrs`} />
               <InfoRow icon="height" label="Height" value={`${formatNumber(profile.height_cm)} cm`} />
               <InfoRow icon="monitor_weight" label="Weight" value={`${formatNumber(profile.weight_kg)} kg`} />
               <InfoRow icon="person" label="Gender" value={labelize(profile.gender)} />
             </ProfileCard>
 
-            <ProfileCard title="Fitness Goal" icon="edit" onEdit={() => setIsEditing(true)}>
+            <ProfileCard title="Fitness Goal" icon="edit" onEdit={openEditor}>
               <PillRow label="Primary Goal" value={labelize(profile.goal)} tone="primary" />
               <PillRow label="Target Weight" value={`${targetWeight(profile)} kg`} tone="outline" />
               <PillRow label="Activity Level" value={labelize(profile.activity_level)} tone="orange" />
               <PillRow label="Experience" value={labelize(profile.experience_level)} tone="secondary" />
             </ProfileCard>
 
-            <ProfileCard title="Preferences" icon="settings" onEdit={() => setIsEditing(true)}>
+            <ProfileCard title="Preferences" icon="settings" onEdit={openEditor}>
               <div>
                 <p className="mb-3 text-xs font-bold uppercase tracking-wide text-[#c5c9ac]">
                   Workout Days
@@ -450,6 +543,112 @@ export default function ProfilePage() {
                 <AccountRow label="Email" value={userData.email} />
                 <AccountRow label="Password" value="••••••••••••" />
               </div>
+            </ProfileCard>
+
+            <ProfileCard title="Whoop Export Score" className="lg:col-span-3">
+              <div className="rounded-xl border border-[#f97316]/20 bg-[#f97316]/5 p-5">
+                <p className="text-sm font-semibold uppercase tracking-wide text-[#ffad6f]">
+                  Import recovery data
+                </p>
+                <p className="mt-2 max-w-3xl text-sm leading-6 text-[#c5c9ac]">
+                  Upload your Whoop export as CSV, JSON, or ZIP. Fit Buddy will
+                  compare recovery signals with your checked workouts and logged
+                  meals from the last 30 days.
+                </p>
+              </div>
+
+              <form
+                onSubmit={handleWhoopAnalyze}
+                className="grid gap-3 md:grid-cols-[1fr_auto]"
+              >
+                <input
+                  type="file"
+                  accept=".csv,.json,.zip,text/csv,application/json,application/zip"
+                  onChange={(event) => {
+                    setWhoopFile(event.target.files?.[0] ?? null);
+                  }}
+                  className="w-full rounded-xl border border-white/10 bg-[#1c1b1b] px-4 py-3 text-sm text-white file:mr-4 file:rounded-lg file:border-0 file:bg-[#f97316] file:px-4 file:py-2 file:text-sm file:font-bold file:text-white hover:border-[#f97316]/40"
+                />
+                <button
+                  type="submit"
+                  disabled={whoopLoading || !whoopFile}
+                  className="rounded-xl bg-[#f97316] px-6 py-3 text-sm font-black text-white transition hover:bg-[#fb923c] disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {whoopLoading ? "Analyzing..." : "Analyze export"}
+                </button>
+              </form>
+
+              {whoopAnalysis && (
+                <div className="grid gap-4">
+                  <div className="grid gap-3 md:grid-cols-4">
+                    <ScoreTile
+                      label="Overall score"
+                      value={`${whoopAnalysis.overall_score}/100`}
+                      accent
+                    />
+                    <ScoreTile
+                      label="Recovery"
+                      value={formatOptional(whoopAnalysis.whoop.recovery_score, "%")}
+                    />
+                    <ScoreTile
+                      label="Sleep"
+                      value={formatOptional(whoopAnalysis.whoop.sleep_score, "%")}
+                    />
+                    <ScoreTile
+                      label="Strain"
+                      value={formatOptional(whoopAnalysis.whoop.strain_score, "%")}
+                    />
+                  </div>
+
+                  <div className="grid gap-4 lg:grid-cols-2">
+                    <div className="rounded-xl border border-white/10 bg-[#1c1b1b] p-5">
+                      <h4 className="text-lg font-black text-white">
+                        Fit Buddy consistency
+                      </h4>
+                      <div className="mt-4 grid gap-3">
+                        <PlainRow
+                          label="Workout consistency"
+                          value={`${whoopAnalysis.fit_buddy.workout_consistency}%`}
+                        />
+                        <PlainRow
+                          label="Diet consistency"
+                          value={`${whoopAnalysis.fit_buddy.diet_consistency}%`}
+                        />
+                        <PlainRow
+                          label="Workout days"
+                          value={`${whoopAnalysis.fit_buddy.completed_workout_days}/${whoopAnalysis.fit_buddy.target_workout_days}`}
+                        />
+                        <PlainRow
+                          label="Logged diet days"
+                          value={`${whoopAnalysis.fit_buddy.logged_diet_days}/30`}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-white/10 bg-[#1c1b1b] p-5">
+                      <h4 className="text-lg font-black text-white">
+                        Coach notes
+                      </h4>
+                      <p className="mt-3 text-sm leading-6 text-[#c5c9ac]">
+                        {whoopAnalysis.summary}
+                      </p>
+                      <ul className="mt-4 grid gap-2 text-sm text-white">
+                        {whoopAnalysis.recommendations.map((item) => (
+                          <li key={item} className="flex gap-2">
+                            <span className="text-[#f97316]">-</span>
+                            <span>{item}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+
+                  <p className="text-xs text-[#c5c9ac]">
+                    Analyzed {whoopAnalysis.source.rows_analyzed} rows from{" "}
+                    {whoopAnalysis.source.filename}.
+                  </p>
+                </div>
+              )}
             </ProfileCard>
           </div>
 
@@ -534,11 +733,11 @@ function ProfileCard({
     >
       <div className="mb-6 flex items-center justify-between border-b border-[#444932] pb-3">
         <h3 className="text-2xl font-bold text-white">{title}</h3>
-        {icon && (
+        {icon && onEdit && (
           <button
             type="button"
             onClick={onEdit}
-            className="rounded-full p-1 text-[#f97316] transition hover:bg-[#f97316]/10 hover:text-[#ffad6f]"
+            className="flex h-10 w-10 items-center justify-center rounded-full text-[#f97316] transition hover:bg-[#f97316]/10 hover:text-[#ffad6f]"
             aria-label={`Edit ${title}`}
           >
             <span className="material-symbols-outlined">{icon}</span>
@@ -547,6 +746,31 @@ function ProfileCard({
       </div>
       <div className="flex flex-col gap-5">{children}</div>
     </section>
+  );
+}
+
+function ScoreTile({
+  label,
+  value,
+  accent = false,
+}: {
+  label: string;
+  value: string;
+  accent?: boolean;
+}) {
+  return (
+    <div className="rounded-xl border border-white/10 bg-[#0f0f0f] p-4">
+      <p className="text-xs font-bold uppercase tracking-wide text-[#c5c9ac]">
+        {label}
+      </p>
+      <p
+        className={`mt-2 text-3xl font-black ${
+          accent ? "text-[#f97316]" : "text-white"
+        }`}
+      >
+        {value}
+      </p>
+    </div>
   );
 }
 
@@ -698,6 +922,14 @@ function labelize(value: string) {
 
 function formatNumber(value: number) {
   return Number.isInteger(value) ? String(value) : value.toFixed(1);
+}
+
+function formatOptional(value: number | null | undefined, suffix = "") {
+  if (typeof value !== "number" || Number.isNaN(value)) {
+    return "Not found";
+  }
+
+  return `${formatNumber(value)}${suffix}`;
 }
 
 function targetWeight(profile: ProfileData) {
