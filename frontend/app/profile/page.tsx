@@ -89,6 +89,45 @@ type WhoopAnalysis = {
   recommendations: string[];
 };
 
+type WearableMetric = {
+  date: string;
+  sleep_minutes: number | null;
+  sleep_score: number | null;
+  recovery_score: number | null;
+  hrv: number | null;
+  resting_hr: number | null;
+  strain: number | null;
+  steps: number | null;
+  calories_burned: number | null;
+  active_minutes: number | null;
+  weight_kg: number | null;
+  synced_at: string;
+};
+
+type WearableWorkout = {
+  workout_type: string | null;
+  started_at: string | null;
+  ended_at: string | null;
+  duration_minutes: number | null;
+  calories: number | null;
+  avg_hr: number | null;
+  max_hr: number | null;
+  strain: number | null;
+  synced_at: string;
+};
+
+type IntegrationStatus = {
+  user_id: number;
+  whoop: {
+    connected: boolean;
+    configured: boolean;
+    provider: string | null;
+    last_synced_at: string | null;
+    latest_metrics: WearableMetric | null;
+    latest_workout: WearableWorkout | null;
+  };
+};
+
 export default function ProfilePage() {
   const router = useRouter();
   const editorRef = useRef<HTMLFormElement | null>(null);
@@ -115,6 +154,52 @@ export default function ProfilePage() {
   const [whoopFile, setWhoopFile] = useState<File | null>(null);
   const [whoopLoading, setWhoopLoading] = useState(false);
   const [whoopAnalysis, setWhoopAnalysis] = useState<WhoopAnalysis | null>(null);
+  const [integrationStatus, setIntegrationStatus] = useState<IntegrationStatus | null>(null);
+  const [integrationLoading, setIntegrationLoading] = useState(false);
+
+  async function refreshIntegrations(authToken = localStorage.getItem("token")) {
+    if (!authToken) {
+      return;
+    }
+
+    setIntegrationLoading(true);
+
+    try {
+      const response = await fetch(apiUrl("/integrations/status"), {
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+        },
+      });
+
+      if (response.ok) {
+        setIntegrationStatus((await response.json()) as IntegrationStatus);
+      }
+    } catch (error) {
+      console.error("Error loading integrations:", error);
+    } finally {
+      setIntegrationLoading(false);
+    }
+  }
+
+  function showIntegrationRedirectMessage() {
+    const params = new URLSearchParams(window.location.search);
+    const integration = params.get("integration");
+    const status = params.get("status");
+
+    if (integration !== "whoop" || !status) {
+      return;
+    }
+
+    if (status === "connected") {
+      setMessage("WHOOP connected successfully. You can sync your latest data now.");
+    } else if (params.get("reason") === "whoop_not_configured") {
+      setMessage("WHOOP is not configured on the backend yet.");
+    } else {
+      setMessage("WHOOP connection could not be completed. Please try again.");
+    }
+
+    window.history.replaceState(null, "", window.location.pathname);
+  }
 
   useEffect(() => {
     async function loadUserProfile() {
@@ -167,6 +252,8 @@ export default function ProfilePage() {
           injuries: reportProfile.injuries || "",
           workout_days: String(reportProfile.workout_days),
         });
+        await refreshIntegrations(token);
+        showIntegrationRedirectMessage();
       } catch (error) {
         console.error("Error loading profile:", error);
         router.push("/signin");
@@ -304,6 +391,101 @@ export default function ProfilePage() {
     }
   }
 
+  function handleWhoopConnect() {
+    const token = localStorage.getItem("token");
+
+    if (!token) {
+      router.push("/signin");
+      return;
+    }
+
+    window.location.href = apiUrl(
+      `/integrations/whoop/connect?token=${encodeURIComponent(token)}`,
+    );
+  }
+
+  async function handleWhoopSync() {
+    const token = localStorage.getItem("token");
+
+    if (!token) {
+      router.push("/signin");
+      return;
+    }
+
+    setIntegrationLoading(true);
+    setMessage("");
+
+    try {
+      const response = await fetch(apiUrl("/integrations/whoop/sync"), {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.detail || "Could not sync WHOOP data.");
+      }
+
+      setIntegrationStatus((current) =>
+        current
+          ? { ...current, whoop: data.status }
+          : { user_id: userData?.id ?? 0, whoop: data.status },
+      );
+      setMessage(
+        `WHOOP synced: ${data.daily_metrics_synced} daily records and ${data.workouts_synced} workouts.`,
+      );
+    } catch (error) {
+      console.error("Error syncing WHOOP:", error);
+      setMessage(
+        error instanceof Error
+          ? error.message
+          : "Could not sync WHOOP data.",
+      );
+    } finally {
+      setIntegrationLoading(false);
+    }
+  }
+
+  async function handleWhoopDisconnect() {
+    const token = localStorage.getItem("token");
+
+    if (!token) {
+      router.push("/signin");
+      return;
+    }
+
+    setIntegrationLoading(true);
+    setMessage("");
+
+    try {
+      const response = await fetch(apiUrl("/integrations/whoop"), {
+        method: "DELETE",
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.detail || "Could not disconnect WHOOP.");
+      }
+
+      await refreshIntegrations(token);
+      setMessage("WHOOP disconnected.");
+    } catch (error) {
+      console.error("Error disconnecting WHOOP:", error);
+      setMessage(
+        error instanceof Error
+          ? error.message
+          : "Could not disconnect WHOOP.",
+      );
+    } finally {
+      setIntegrationLoading(false);
+    }
+  }
+
   function handleLogout() {
     localStorage.removeItem("token");
     localStorage.removeItem("profile_id");
@@ -326,6 +508,9 @@ export default function ProfilePage() {
   }
 
   const selectedWorkoutDays = Number(form.workout_days || profile.workout_days);
+  const whoopStatus = integrationStatus?.whoop;
+  const whoopConnected = Boolean(whoopStatus?.connected);
+  const whoopConfigured = whoopStatus?.configured ?? false;
 
   return (
     <main className="min-h-screen bg-[#0a0a0a] text-[#e5e2e1]">
@@ -543,6 +728,115 @@ export default function ProfilePage() {
                 <AccountRow label="Email" value={userData.email} />
                 <AccountRow label="Password" value="••••••••••••" />
               </div>
+            </ProfileCard>
+
+            <ProfileCard title="Wearable Integrations" className="lg:col-span-3">
+              <div className="grid gap-4 lg:grid-cols-[1fr_auto] lg:items-center">
+                <div>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <span className="material-symbols-outlined text-[#f97316]">
+                      monitor_heart
+                    </span>
+                    <h4 className="text-2xl font-black text-white">WHOOP</h4>
+                    <span
+                      className={`rounded-full px-3 py-1 text-xs font-black ${
+                        whoopConnected
+                          ? "bg-[#4edea3]/15 text-[#8ff8c8]"
+                          : "bg-white/10 text-[#c5c9ac]"
+                      }`}
+                    >
+                      {whoopConnected ? "Connected" : "Not connected"}
+                    </span>
+                  </div>
+                  <p className="mt-3 max-w-3xl text-sm leading-6 text-[#c5c9ac]">
+                    Connect WHOOP to sync recovery, sleep, strain, workouts, and
+                    body measurements into Fit Buddy. Phase 1 stores the data
+                    safely; adaptive dashboard and workout changes come later.
+                  </p>
+                  {!whoopConfigured && (
+                    <p className="mt-3 rounded-lg border border-[#f97316]/30 bg-[#f97316]/10 px-4 py-3 text-sm text-[#ffcfad]">
+                      WHOOP credentials are not configured on the backend yet.
+                    </p>
+                  )}
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-3 lg:min-w-[420px]">
+                  {!whoopConnected ? (
+                    <button
+                      type="button"
+                      onClick={handleWhoopConnect}
+                      disabled={!whoopConfigured || integrationLoading}
+                      className="rounded-xl bg-[#f97316] px-5 py-3 text-sm font-black text-white transition hover:bg-[#fb923c] disabled:cursor-not-allowed disabled:opacity-50 sm:col-span-3"
+                    >
+                      Connect WHOOP
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleWhoopSync}
+                        disabled={!whoopConfigured || integrationLoading}
+                        className="rounded-xl bg-[#f97316] px-5 py-3 text-sm font-black text-white transition hover:bg-[#fb923c] disabled:cursor-not-allowed disabled:opacity-50 sm:col-span-2"
+                      >
+                        {integrationLoading ? "Syncing..." : "Sync Now"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleWhoopDisconnect}
+                        disabled={integrationLoading}
+                        className="rounded-xl border border-red-500/60 px-5 py-3 text-sm font-black text-red-300 transition hover:bg-red-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        Disconnect
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid gap-3 md:grid-cols-4">
+                <ScoreTile
+                  label="Last synced"
+                  value={formatDateTime(whoopStatus?.last_synced_at)}
+                />
+                <ScoreTile
+                  label="Recovery"
+                  value={formatOptional(whoopStatus?.latest_metrics?.recovery_score, "%")}
+                />
+                <ScoreTile
+                  label="Sleep"
+                  value={formatSleepMinutes(whoopStatus?.latest_metrics?.sleep_minutes)}
+                />
+                <ScoreTile
+                  label="Strain"
+                  value={formatOptional(whoopStatus?.latest_metrics?.strain)}
+                />
+              </div>
+
+              {whoopStatus?.latest_workout && (
+                <div className="rounded-xl border border-white/10 bg-[#1c1b1b] p-5">
+                  <p className="text-xs font-bold uppercase tracking-wide text-[#c5c9ac]">
+                    Latest detected workout
+                  </p>
+                  <div className="mt-3 grid gap-3 md:grid-cols-4">
+                    <PlainRow
+                      label="Type"
+                      value={whoopStatus.latest_workout.workout_type || "Workout"}
+                    />
+                    <PlainRow
+                      label="Duration"
+                      value={formatOptional(whoopStatus.latest_workout.duration_minutes, " min")}
+                    />
+                    <PlainRow
+                      label="Calories"
+                      value={formatOptional(whoopStatus.latest_workout.calories, " kcal")}
+                    />
+                    <PlainRow
+                      label="Avg HR"
+                      value={formatOptional(whoopStatus.latest_workout.avg_hr, " bpm")}
+                    />
+                  </div>
+                </div>
+              )}
             </ProfileCard>
 
             <ProfileCard title="Whoop Export Score" className="lg:col-span-3">
@@ -930,6 +1224,34 @@ function formatOptional(value: number | null | undefined, suffix = "") {
   }
 
   return `${formatNumber(value)}${suffix}`;
+}
+
+function formatSleepMinutes(value: number | null | undefined) {
+  if (typeof value !== "number" || Number.isNaN(value)) {
+    return "Not found";
+  }
+
+  const hours = Math.floor(value / 60);
+  const minutes = Math.round(value % 60);
+  return `${hours}h ${minutes}m`;
+}
+
+function formatDateTime(value: string | null | undefined) {
+  if (!value) {
+    return "Not synced";
+  }
+
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return "Not synced";
+  }
+
+  return date.toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
 }
 
 function targetWeight(profile: ProfileData) {

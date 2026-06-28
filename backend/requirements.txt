@@ -11,3 +11,4 @@ passlib[bcrypt]
 pandas
 openpyxl
 python-multipart
+cryptography

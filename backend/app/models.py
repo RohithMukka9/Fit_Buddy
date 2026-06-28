@@ -278,5 +278,77 @@ class NutritionLog(Base):
     created_at = Column(String)
 
 
+class WearableConnection(Base):
+    __tablename__ = "wearable_connections"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("user_profiles.id"), nullable=False)
+    provider = Column(String, nullable=False)
+    access_token_encrypted = Column(Text, nullable=False)
+    refresh_token_encrypted = Column(Text, nullable=True)
+    expires_at = Column(String, nullable=True)
+    scopes = Column(Text, nullable=True)
+    connected_at = Column(String, nullable=False)
+    last_synced_at = Column(String, nullable=True)
+
+
+class WearableDailyMetric(Base):
+    __tablename__ = "wearable_daily_metrics"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("user_profiles.id"), nullable=False)
+    provider = Column(String, nullable=False)
+    date = Column(String, nullable=False)
+    sleep_minutes = Column(Float, nullable=True)
+    sleep_score = Column(Float, nullable=True)
+    recovery_score = Column(Float, nullable=True)
+    hrv = Column(Float, nullable=True)
+    resting_hr = Column(Float, nullable=True)
+    strain = Column(Float, nullable=True)
+    steps = Column(Integer, nullable=True)
+    calories_burned = Column(Float, nullable=True)
+    active_minutes = Column(Float, nullable=True)
+    weight_kg = Column(Float, nullable=True)
+    source_payload = Column(Text, nullable=True)
+    synced_at = Column(String, nullable=False)
+
+
+class WearableWorkout(Base):
+    __tablename__ = "wearable_workouts"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("user_profiles.id"), nullable=False)
+    provider = Column(String, nullable=False)
+    provider_workout_id = Column(String, nullable=False)
+    workout_type = Column(String, nullable=True)
+    started_at = Column(String, nullable=True)
+    ended_at = Column(String, nullable=True)
+    duration_minutes = Column(Float, nullable=True)
+    calories = Column(Float, nullable=True)
+    avg_hr = Column(Float, nullable=True)
+    max_hr = Column(Float, nullable=True)
+    strain = Column(Float, nullable=True)
+    matched_fitbuddy_session_id = Column(
+        Integer,
+        ForeignKey("workout_sessions.id"),
+        nullable=True,
+    )
+    source_payload = Column(Text, nullable=True)
+    synced_at = Column(String, nullable=False)
+
+
+class ReadinessScore(Base):
+    __tablename__ = "readiness_scores"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("user_profiles.id"), nullable=False)
+    date = Column(String, nullable=False)
+    readiness_status = Column(String, nullable=False)
+    readiness_score = Column(Float, nullable=True)
+    main_reason = Column(Text, nullable=True)
+    workout_adjustment = Column(Text, nullable=True)
+    diet_adjustment = Column(Text, nullable=True)
+    created_at = Column(String, nullable=False)
+
 
 

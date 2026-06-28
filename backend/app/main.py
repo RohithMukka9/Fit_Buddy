@@ -51,6 +51,18 @@ from app.services.auth_service import (
     utcnow_iso,
 )
 from app.services.email_service import frontend_url, send_auth_email
+from app.services.wearable_service import (
+    WHOOP_PROVIDER,
+    WearableConfigError,
+    WearableProviderError,
+    exchange_whoop_code,
+    generate_whoop_state,
+    latest_wearable_summary,
+    sync_whoop_data,
+    upsert_wearable_connection,
+    whoop_authorization_url,
+    whoop_configured,
+)
 
 Base.metadata.create_all(bind=engine)
 
@@ -135,8 +147,9 @@ def create_auth_token(
     profile_id=None,
     expires_minutes=30,
     metadata=None,
+    raw_token=None,
 ):
-    token = generate_secure_token()
+    token = raw_token or generate_secure_token()
     auth_token = models.AuthToken(
         profile_id=profile_id,
         purpose=purpose,
@@ -225,6 +238,50 @@ def send_password_reset_email(db, profile):
 
 def frontend_redirect(path):
     return RedirectResponse(url=frontend_url(path), status_code=302)
+
+
+def request_token(request):
+    authorization = request.headers.get("authorization") or ""
+    if authorization.lower().startswith("bearer "):
+        return authorization.split(" ", 1)[1].strip()
+
+    return request.query_params.get("token")
+
+
+def current_profile_from_request(request, db):
+    token = request_token(request)
+    payload = decode_access_token(token) if token else None
+
+    if not payload:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired token",
+        )
+
+    user_id = payload.get("user_id")
+    profile = db.query(models.UserProfile).filter(
+        models.UserProfile.id == user_id
+    ).first()
+
+    if not profile:
+        raise HTTPException(
+            status_code=404,
+            detail="User not found",
+        )
+
+    return profile
+
+
+def integration_redirect(provider, status, reason=None):
+    params = {
+        "integration": provider,
+        "status": status,
+    }
+
+    if reason:
+        params["reason"] = reason
+
+    return frontend_redirect(f"/profile?{urlencode(params)}")
 
 
 def today_iso():
@@ -1451,6 +1508,139 @@ def get_dashboard_summary(
             "workout": "Completed exercises divided by exercises logged in completed workout sessions for today.",
             "combined_progress": "Average of daily workout completion percent and diet adherence score.",
         },
+    }
+
+
+@app.get("/integrations/status")
+def get_integrations_status(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    profile = current_profile_from_request(request, db)
+    whoop = latest_wearable_summary(db, profile.id, WHOOP_PROVIDER)
+    whoop["configured"] = whoop_configured()
+
+    return {
+        "user_id": profile.id,
+        "whoop": whoop,
+    }
+
+
+@app.get("/integrations/whoop/connect")
+def connect_whoop(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    profile = current_profile_from_request(request, db)
+
+    if not whoop_configured():
+        return integration_redirect(
+            WHOOP_PROVIDER,
+            "error",
+            "whoop_not_configured",
+        )
+
+    state = generate_whoop_state()
+    create_auth_token(
+        db,
+        purpose="whoop_oauth_state",
+        profile_id=profile.id,
+        expires_minutes=10,
+        metadata={"provider": WHOOP_PROVIDER},
+        raw_token=state,
+    )
+
+    try:
+        authorization_url = whoop_authorization_url(state)
+    except WearableConfigError:
+        return integration_redirect(
+            WHOOP_PROVIDER,
+            "error",
+            "whoop_not_configured",
+        )
+
+    return RedirectResponse(url=authorization_url, status_code=302)
+
+
+@app.get("/integrations/whoop/callback")
+def whoop_callback(
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+    db: Session = Depends(get_db),
+):
+    if error:
+        return integration_redirect(WHOOP_PROVIDER, "error", "provider_denied")
+
+    auth_state = get_valid_auth_token(db, state, "whoop_oauth_state")
+    if not code or not auth_state or not auth_state.profile_id:
+        return integration_redirect(WHOOP_PROVIDER, "error", "invalid_state")
+
+    try:
+        token_payload = exchange_whoop_code(code)
+        upsert_wearable_connection(
+            db,
+            auth_state.profile_id,
+            WHOOP_PROVIDER,
+            token_payload,
+        )
+        consume_auth_token(db, auth_state)
+    except (WearableConfigError, WearableProviderError):
+        return integration_redirect(WHOOP_PROVIDER, "error", "connection_failed")
+
+    return integration_redirect(WHOOP_PROVIDER, "connected")
+
+
+@app.post("/integrations/whoop/sync")
+def sync_whoop(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    profile = current_profile_from_request(request, db)
+    connection = db.query(models.WearableConnection).filter(
+        models.WearableConnection.user_id == profile.id,
+        models.WearableConnection.provider == WHOOP_PROVIDER,
+    ).first()
+
+    if not connection:
+        raise HTTPException(
+            status_code=404,
+            detail="WHOOP is not connected",
+        )
+
+    try:
+        result = sync_whoop_data(db, connection)
+    except (WearableConfigError, WearableProviderError) as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc),
+        ) from exc
+
+    return {
+        **result,
+        "status": latest_wearable_summary(db, profile.id, WHOOP_PROVIDER),
+    }
+
+
+@app.delete("/integrations/whoop")
+def disconnect_whoop(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    profile = current_profile_from_request(request, db)
+    connection = db.query(models.WearableConnection).filter(
+        models.WearableConnection.user_id == profile.id,
+        models.WearableConnection.provider == WHOOP_PROVIDER,
+    ).first()
+
+    if connection:
+        db.delete(connection)
+        db.commit()
+
+    return {
+        "provider": WHOOP_PROVIDER,
+        "connected": False,
+        "message": "WHOOP disconnected",
     }
 
 
