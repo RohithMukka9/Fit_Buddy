@@ -77,6 +77,11 @@ class PasswordResetRequest(BaseModel):
     new_password: str
 
 
+class ChangePasswordRequest(BaseModel):
+    current_password: str
+    new_password: str
+
+
 class OAuthStartResponse(BaseModel):
     authorization_url: str
 

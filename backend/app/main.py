@@ -1911,6 +1911,35 @@ def reset_password(
     return {"message": "Password reset successfully"}
 
 
+@app.post("/auth/change-password")
+def change_password(
+    request_data: schemas.ChangePasswordRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    profile = current_profile_from_request(request, db)
+
+    if len(request_data.new_password) < 8:
+        raise HTTPException(
+            status_code=400,
+            detail="Password must be at least 8 characters"
+        )
+
+    if not verify_password(
+        request_data.current_password,
+        profile.hashed_password,
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Current password is incorrect"
+        )
+
+    profile.hashed_password = hash_password(request_data.new_password)
+    db.commit()
+
+    return {"message": "Password changed successfully"}
+
+
 @app.get("/oauth/google/start", response_model=schemas.OAuthStartResponse)
 def google_oauth_start(
     request: Request,

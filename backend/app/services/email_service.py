@@ -31,13 +31,14 @@ def send_auth_email(to_email: str, subject: str, body: str):
     smtp_from = os.getenv("SMTP_FROM") or os.getenv("MAIL_FROM")
 
     if not smtp_host or not smtp_from:
-        print(
-            "\n--- Fit Buddy auth email ---"
-            f"\nTo: {to_email}"
-            f"\nSubject: {subject}"
-            f"\n\n{body}"
-            "\n--- End auth email ---\n"
-        )
+        if os.getenv("AUTH_EMAIL_DEBUG", "false").lower() == "true":
+            print(
+                "\n--- Fit Buddy auth email debug ---"
+                f"\nTo: {to_email}"
+                f"\nSubject: {subject}"
+                f"\n\n{body}"
+                "\n--- End auth email debug ---\n"
+            )
         return False
 
     smtp_port = int(os.getenv("SMTP_PORT", "587"))
@@ -51,11 +52,15 @@ def send_auth_email(to_email: str, subject: str, body: str):
     message["Subject"] = subject
     message.set_content(body)
 
-    with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
-        if use_tls:
-            server.starttls()
-        if smtp_user and smtp_password:
-            server.login(smtp_user, smtp_password)
-        server.send_message(message)
+    try:
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+            if use_tls:
+                server.starttls()
+            if smtp_user and smtp_password:
+                server.login(smtp_user, smtp_password)
+            server.send_message(message)
+    except (OSError, smtplib.SMTPException):
+        print("Fit Buddy auth email could not be sent. Check SMTP configuration.")
+        return False
 
     return True

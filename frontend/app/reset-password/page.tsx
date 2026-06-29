@@ -9,6 +9,7 @@ export default function ResetPasswordPage() {
   const router = useRouter();
   const [token, setToken] = useState("");
   const [password, setPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
   const [message, setMessage] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -24,6 +25,17 @@ export default function ResetPasswordPage() {
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setMessage("");
+
+    if (password.length < 8) {
+      setMessage("Password must be at least 8 characters.");
+      return;
+    }
+
+    if (password !== confirmPassword) {
+      setMessage("Passwords do not match.");
+      return;
+    }
+
     setIsSubmitting(true);
 
     try {
@@ -77,11 +89,20 @@ export default function ResetPasswordPage() {
             onChange={(event) => setPassword(event.target.value)}
             type="password"
           />
+          <div className="mt-5">
+            <Input
+              label="Confirm password"
+              name="confirmPassword"
+              value={confirmPassword}
+              onChange={(event) => setConfirmPassword(event.target.value)}
+              type="password"
+            />
+          </div>
         </div>
 
         <button
           type="submit"
-          disabled={!token || isSubmitting}
+          disabled={!token || isSubmitting || password.length < 8 || password !== confirmPassword}
           className="mt-8 w-full rounded-xl bg-[#caf300] px-6 py-4 text-lg font-black text-[#171e00] transition hover:bg-[#f97316] hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
         >
           {isSubmitting ? "Updating..." : "Update Password"}

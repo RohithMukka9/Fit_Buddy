@@ -1,6 +1,7 @@
 "use client";
 
 import { apiUrl } from "@/lib/api";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   useEffect,
@@ -60,6 +61,12 @@ type FormState = {
   diet_preference: string;
   injuries: string;
   workout_days: string;
+};
+
+type PasswordFormState = {
+  currentPassword: string;
+  newPassword: string;
+  confirmPassword: string;
 };
 
 type WhoopAnalysis = {
@@ -147,8 +154,15 @@ export default function ProfilePage() {
     injuries: "",
     workout_days: "",
   });
+  const [passwordForm, setPasswordForm] = useState<PasswordFormState>({
+    currentPassword: "",
+    newPassword: "",
+    confirmPassword: "",
+  });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [preferenceSaving, setPreferenceSaving] = useState(false);
+  const [passwordSaving, setPasswordSaving] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
   const [message, setMessage] = useState("");
   const [whoopFile, setWhoopFile] = useState<File | null>(null);
@@ -274,6 +288,13 @@ export default function ProfilePage() {
     }));
   }
 
+  function handlePasswordChange(event: ChangeEvent<HTMLInputElement>) {
+    setPasswordForm((current) => ({
+      ...current,
+      [event.target.name]: event.target.value,
+    }));
+  }
+
   function scrollToEditor() {
     window.setTimeout(() => {
       editorRef.current?.scrollIntoView({
@@ -349,6 +370,108 @@ export default function ProfilePage() {
       setMessage("Failed to update profile. Please try again.");
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleWorkoutDaysUpdate(workoutDays: string) {
+    if (!userData || !profile) {
+      return;
+    }
+
+    if (String(profile.workout_days) === workoutDays) {
+      return;
+    }
+
+    setPreferenceSaving(true);
+    setMessage("");
+
+    try {
+      const response = await fetch(apiUrl(`/profiles/${userData.id}`), {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          workout_days: Number(workoutDays),
+        }),
+      });
+
+      if (!response.ok) {
+        throw new Error("Failed to update workout days");
+      }
+
+      const updatedProfile = (await response.json()) as ProfileData;
+      setProfile(updatedProfile);
+      setForm((current) => ({
+        ...current,
+        workout_days: String(updatedProfile.workout_days),
+      }));
+      setMessage("Workout days updated successfully.");
+      setTimeout(() => setMessage(""), 3000);
+    } catch (error) {
+      console.error("Error updating workout days:", error);
+      setMessage("Failed to update workout days. Please try again.");
+    } finally {
+      setPreferenceSaving(false);
+    }
+  }
+
+  async function handleChangePassword(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+
+    const token = localStorage.getItem("token");
+    if (!token) {
+      router.push("/signin");
+      return;
+    }
+
+    if (passwordForm.newPassword.length < 8) {
+      setMessage("New password must be at least 8 characters.");
+      return;
+    }
+
+    if (passwordForm.newPassword !== passwordForm.confirmPassword) {
+      setMessage("New password and confirmation do not match.");
+      return;
+    }
+
+    setPasswordSaving(true);
+    setMessage("");
+
+    try {
+      const response = await fetch(apiUrl("/auth/change-password"), {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          current_password: passwordForm.currentPassword,
+          new_password: passwordForm.newPassword,
+        }),
+      });
+      const data = await response.json();
+
+      if (!response.ok) {
+        throw new Error(data.detail || "Could not change password.");
+      }
+
+      setPasswordForm({
+        currentPassword: "",
+        newPassword: "",
+        confirmPassword: "",
+      });
+      setMessage(data.message || "Password changed successfully.");
+      setTimeout(() => setMessage(""), 3000);
+    } catch (error) {
+      console.error("Error changing password:", error);
+      setMessage(
+        error instanceof Error
+          ? error.message
+          : "Could not change password. Please try again.",
+      );
+    } finally {
+      setPasswordSaving(false);
     }
   }
 
@@ -718,15 +841,99 @@ export default function ProfilePage() {
                     </span>
                   ))}
                 </div>
+                <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {WORKOUT_DAY_OPTIONS.map(([value, label]) => (
+                    <button
+                      key={value}
+                      type="button"
+                      onClick={() => handleWorkoutDaysUpdate(value)}
+                      disabled={preferenceSaving}
+                      className={`rounded-lg border px-3 py-2 text-xs font-black transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                        form.workout_days === value
+                          ? "border-[#caf300] bg-[#caf300] text-[#171e00]"
+                          : "border-white/10 bg-white/5 text-[#c5c9ac] hover:border-[#f97316]/50 hover:text-white"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
               </div>
               <PlainRow label="Dietary Path" value={labelize(profile.diet_preference)} />
               <PlainRow label="Allergies/Injuries" value={profile.injuries || "None"} />
             </ProfileCard>
 
-            <ProfileCard title="Account Security" className="lg:col-span-2">
-              <div className="grid gap-3 md:grid-cols-2">
-                <AccountRow label="Email" value={userData.email} />
-                <AccountRow label="Password" value="••••••••••••" />
+            <ProfileCard title="Account Security" className="lg:col-span-3">
+              <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+                <div className="grid gap-3">
+                  <AccountRow label="Email" value={userData.email} />
+                  <div className="rounded-lg border border-[#444932] bg-[#1c1b1b] p-4">
+                    <p className="text-xs font-bold text-[#c5c9ac]">Password</p>
+                    <p className="mt-1 text-white">••••••••••••</p>
+                    <Link
+                      href="/forgot-password"
+                      className="mt-3 inline-flex text-sm font-bold text-[#f97316] transition hover:text-white"
+                    >
+                      Forgot password?
+                    </Link>
+                  </div>
+                </div>
+
+                <form
+                  onSubmit={handleChangePassword}
+                  className="rounded-xl border border-white/10 bg-[#0f0f0f] p-5"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h4 className="text-xl font-black text-white">
+                        Change password
+                      </h4>
+                      <p className="mt-2 text-sm leading-6 text-[#c5c9ac]">
+                        Enter your current password and choose a new one with at
+                        least 8 characters.
+                      </p>
+                    </div>
+                    <span className="material-symbols-outlined text-[#f97316]">
+                      lock_reset
+                    </span>
+                  </div>
+
+                  <div className="mt-5 grid gap-4 md:grid-cols-3">
+                    <ProfileInput
+                      label="Current password"
+                      name="currentPassword"
+                      value={passwordForm.currentPassword}
+                      onChange={handlePasswordChange}
+                      type="password"
+                    />
+                    <ProfileInput
+                      label="New password"
+                      name="newPassword"
+                      value={passwordForm.newPassword}
+                      onChange={handlePasswordChange}
+                      type="password"
+                    />
+                    <ProfileInput
+                      label="Confirm new password"
+                      name="confirmPassword"
+                      value={passwordForm.confirmPassword}
+                      onChange={handlePasswordChange}
+                      type="password"
+                    />
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={
+                      passwordSaving ||
+                      passwordForm.newPassword.length < 8 ||
+                      passwordForm.newPassword !== passwordForm.confirmPassword
+                    }
+                    className="mt-5 rounded-xl bg-[#f97316] px-5 py-3 text-sm font-black text-white transition hover:bg-[#fb923c] disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {passwordSaving ? "Updating..." : "Update password"}
+                  </button>
+                </form>
               </div>
             </ProfileCard>
 
