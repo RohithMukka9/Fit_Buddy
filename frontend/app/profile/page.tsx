@@ -978,7 +978,7 @@ export default function ProfilePage() {
               <WearableIntegrationPanel
                 provider="fitbit"
                 name="Fitbit"
-                description="Sync sleep, steps, active minutes, calories burned, weight, heart rate, and workouts into Fit Buddy."
+                description="Sync Fitbit health data through Google Health API, including sleep, steps, active minutes, calories burned, weight, heart rate, and workouts."
                 status={fitbitStatus}
                 connected={fitbitConnected}
                 configured={fitbitConfigured}

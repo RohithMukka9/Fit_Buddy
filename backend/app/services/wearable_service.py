@@ -25,15 +25,14 @@ WHOOP_SCOPES = [
     "read:body_measurement",
 ]
 FITBIT_PROVIDER = "fitbit"
-FITBIT_AUTH_URL = "https://www.fitbit.com/oauth2/authorize"
-FITBIT_TOKEN_URL = "https://api.fitbit.com/oauth2/token"
-FITBIT_API_BASE_URL = "https://api.fitbit.com"
-FITBIT_SCOPES = [
-    "activity",
-    "heartrate",
-    "profile",
-    "sleep",
-    "weight",
+GOOGLE_HEALTH_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
+GOOGLE_HEALTH_TOKEN_URL = "https://oauth2.googleapis.com/token"
+GOOGLE_HEALTH_API_BASE_URL = "https://health.googleapis.com/v4"
+GOOGLE_HEALTH_SCOPES = [
+    "https://www.googleapis.com/auth/googlehealth.activity_and_fitness.readonly",
+    "https://www.googleapis.com/auth/googlehealth.health_metrics_and_measurements.readonly",
+    "https://www.googleapis.com/auth/googlehealth.profile.readonly",
+    "https://www.googleapis.com/auth/googlehealth.sleep.readonly",
 ]
 
 
@@ -132,7 +131,7 @@ def whoop_configured():
     )
 
 
-def fitbit_env(name):
+def google_health_env(name):
     value = os.getenv(name)
     if not value:
         raise WearableConfigError(f"{name} is not configured")
@@ -144,9 +143,9 @@ def fitbit_configured():
     return all(
         os.getenv(name)
         for name in [
-            "FITBIT_CLIENT_ID",
-            "FITBIT_CLIENT_SECRET",
-            "FITBIT_REDIRECT_URI",
+            "GOOGLE_HEALTH_CLIENT_ID",
+            "GOOGLE_HEALTH_CLIENT_SECRET",
+            "GOOGLE_HEALTH_REDIRECT_URI",
             "TOKEN_ENCRYPTION_KEY",
         ]
     )
@@ -202,13 +201,15 @@ def whoop_authorization_url(state):
 
 def fitbit_authorization_url(state):
     params = {
-        "client_id": fitbit_env("FITBIT_CLIENT_ID"),
-        "redirect_uri": fitbit_env("FITBIT_REDIRECT_URI"),
+        "client_id": google_health_env("GOOGLE_HEALTH_CLIENT_ID"),
+        "redirect_uri": google_health_env("GOOGLE_HEALTH_REDIRECT_URI"),
         "response_type": "code",
-        "scope": " ".join(FITBIT_SCOPES),
+        "scope": " ".join(GOOGLE_HEALTH_SCOPES),
         "state": state,
+        "access_type": "offline",
+        "prompt": "consent",
     }
-    return f"{FITBIT_AUTH_URL}?{urlencode(params)}"
+    return f"{GOOGLE_HEALTH_AUTH_URL}?{urlencode(params)}"
 
 
 def request_whoop_token(payload):
@@ -241,16 +242,21 @@ def exchange_whoop_code(code):
 
 
 def request_fitbit_token(payload):
+    data = {
+        **payload,
+        "client_id": google_health_env("GOOGLE_HEALTH_CLIENT_ID"),
+        "client_secret": google_health_env("GOOGLE_HEALTH_CLIENT_SECRET"),
+    }
+
     response = requests.post(
-        FITBIT_TOKEN_URL,
-        data={key: value for key, value in payload.items() if value},
-        auth=(fitbit_env("FITBIT_CLIENT_ID"), fitbit_env("FITBIT_CLIENT_SECRET")),
+        GOOGLE_HEALTH_TOKEN_URL,
+        data={key: value for key, value in data.items() if value},
         headers={"Content-Type": "application/x-www-form-urlencoded"},
         timeout=20,
     )
 
     if not response.ok:
-        raise WearableProviderError("Fitbit token request failed")
+        raise WearableProviderError("Google Health token request failed")
 
     return response.json()
 
@@ -259,7 +265,7 @@ def exchange_fitbit_code(code):
     return request_fitbit_token({
         "grant_type": "authorization_code",
         "code": code,
-        "redirect_uri": fitbit_env("FITBIT_REDIRECT_URI"),
+        "redirect_uri": google_health_env("GOOGLE_HEALTH_REDIRECT_URI"),
     })
 
 
@@ -400,7 +406,7 @@ def fitbit_get(db, connection, path, params=None):
     access_token, connection = access_token_for_connection(db, connection)
 
     response = requests.get(
-        f"{FITBIT_API_BASE_URL}{path}",
+        f"{GOOGLE_HEALTH_API_BASE_URL}{path}",
         headers={"Authorization": f"Bearer {access_token}"},
         params=params or {},
         timeout=25,
@@ -410,14 +416,46 @@ def fitbit_get(db, connection, path, params=None):
         connection = refresh_fitbit_connection(db, connection)
         access_token = decrypt_token(connection.access_token_encrypted)
         response = requests.get(
-            f"{FITBIT_API_BASE_URL}{path}",
+            f"{GOOGLE_HEALTH_API_BASE_URL}{path}",
             headers={"Authorization": f"Bearer {access_token}"},
             params=params or {},
             timeout=25,
         )
 
     if not response.ok:
-        raise WearableProviderError(f"Fitbit request failed for {path}")
+        raise WearableProviderError(f"Google Health request failed for {path}")
+
+    return response.json(), connection
+
+
+def fitbit_post(db, connection, path, payload=None):
+    access_token, connection = access_token_for_connection(db, connection)
+
+    response = requests.post(
+        f"{GOOGLE_HEALTH_API_BASE_URL}{path}",
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json",
+        },
+        json=payload or {},
+        timeout=25,
+    )
+
+    if response.status_code == 401:
+        connection = refresh_fitbit_connection(db, connection)
+        access_token = decrypt_token(connection.access_token_encrypted)
+        response = requests.post(
+            f"{GOOGLE_HEALTH_API_BASE_URL}{path}",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json",
+            },
+            json=payload or {},
+            timeout=25,
+        )
+
+    if not response.ok:
+        raise WearableProviderError(f"Google Health request failed for {path}")
 
     return response.json(), connection
 
@@ -531,7 +569,12 @@ def upsert_workout(db, user_id, provider, workout):
 
 
 def upsert_fitbit_workout(db, user_id, workout):
-    provider_workout_id = str(workout.get("logId") or workout.get("activityLogId") or "")
+    provider_workout_id = str(
+        workout.get("name")
+        or workout.get("id")
+        or workout.get("provider_workout_id")
+        or ""
+    )
     if not provider_workout_id:
         return None
 
@@ -550,17 +593,12 @@ def upsert_fitbit_workout(db, user_id, workout):
         )
         db.add(stored)
 
-    start_time = workout.get("startTime")
-    date_key = workout.get("startDate")
-    started_at = f"{date_key}T{start_time}" if date_key and start_time else date_key
-    duration_ms = safe_number(workout.get("duration"))
-
-    stored.workout_type = str(workout.get("activityName") or "Workout")
-    stored.started_at = iso_or_none(started_at)
-    stored.ended_at = None
-    stored.duration_minutes = round(duration_ms / 60000, 1) if duration_ms else None
+    stored.workout_type = str(workout.get("workout_type") or "Workout")
+    stored.started_at = iso_or_none(workout.get("started_at"))
+    stored.ended_at = iso_or_none(workout.get("ended_at"))
+    stored.duration_minutes = safe_number(workout.get("duration_minutes"))
     stored.calories = safe_number(workout.get("calories"))
-    stored.avg_hr = safe_number(workout.get("averageHeartRate"))
+    stored.avg_hr = safe_number(workout.get("avg_hr"))
     stored.max_hr = None
     stored.strain = None
     stored.source_payload = json.dumps(workout)
@@ -755,33 +793,176 @@ def sync_whoop_data(db, connection):
     }
 
 
-def fitbit_sleep_score(sleep_payload):
-    summary = sleep_payload.get("summary") or {}
-    efficiency = safe_number(summary.get("efficiency"))
-    if efficiency is not None:
-        return efficiency
-
-    sleep_records = sleep_payload.get("sleep") or []
-    scores = [
-        safe_number(record.get("efficiency"))
-        for record in sleep_records
-        if safe_number(record.get("efficiency")) is not None
-    ]
-    if not scores:
-        return None
-
-    return round(sum(scores) / len(scores), 1)
+def civil_date(date_value):
+    return {
+        "year": date_value.year,
+        "month": date_value.month,
+        "day": date_value.day,
+    }
 
 
-def fitbit_resting_hr(heart_payload):
-    datasets = heart_payload.get("activities-heart") or []
-    for item in datasets:
-        value = item.get("value") or {}
-        resting = safe_number(value.get("restingHeartRate"))
-        if resting is not None:
-            return resting
+def first_number(value):
+    number = safe_number(value)
+    if number is not None:
+        return number
+
+    if isinstance(value, dict):
+        for item in value.values():
+            found = first_number(item)
+            if found is not None:
+                return found
+
+    if isinstance(value, list):
+        for item in value:
+            found = first_number(item)
+            if found is not None:
+                return found
 
     return None
+
+
+def nested_value(record, *path):
+    current = record
+    for item in path:
+        if not isinstance(current, dict):
+            return None
+        current = current.get(item)
+
+    return current
+
+
+def google_health_rollup_value(payload):
+    data_points = (
+        payload.get("dataPoints")
+        or payload.get("data_points")
+        or payload.get("rollupDataPoints")
+        or payload.get("rollup_data_points")
+        or []
+    )
+
+    if isinstance(data_points, dict):
+        data_points = [data_points]
+
+    for data_point in data_points:
+        value = data_point.get("value") or data_point.get("dataTypeValue") or data_point
+        number = first_number(value)
+        if number is not None:
+            return number
+
+    return first_number(payload)
+
+
+def google_health_rollup(db, connection, data_type, date_key):
+    date_value = datetime.fromisoformat(date_key).date()
+    payload = {
+        "startTime": {"civilDateTime": {"date": civil_date(date_value)}},
+        "endTime": {"civilDateTime": {"date": civil_date(date_value + timedelta(days=1))}},
+    }
+    return fitbit_post(
+        db,
+        connection,
+        f"/users/me/dataTypes/{data_type}/dataPoints:dailyRollUp",
+        payload,
+    )
+
+
+def google_health_list(db, connection, data_type, filter_value, page_size=100):
+    return fitbit_get(
+        db,
+        connection,
+        f"/users/me/dataTypes/{data_type}/dataPoints",
+        {
+            "filter": filter_value,
+            "pageSize": page_size,
+        },
+    )
+
+
+def google_health_data_points(payload):
+    data_points = payload.get("dataPoints") or payload.get("data_points") or []
+    return data_points if isinstance(data_points, list) else []
+
+
+def google_health_interval(record):
+    return (
+        nested_value(record, "interval")
+        or nested_value(record, "value", "interval")
+        or nested_value(record, "sleep", "interval")
+        or nested_value(record, "exercise", "interval")
+        or {}
+    )
+
+
+def interval_datetime(interval, *keys):
+    for key in keys:
+        value = interval.get(key)
+        if isinstance(value, str):
+            parsed = parse_iso_datetime(value)
+            if parsed:
+                return parsed
+
+        if isinstance(value, dict):
+            date_part = value.get("date") or {}
+            time_part = value.get("time") or {}
+            if date_part:
+                try:
+                    return datetime(
+                        int(date_part.get("year")),
+                        int(date_part.get("month")),
+                        int(date_part.get("day")),
+                        int(time_part.get("hours") or 0),
+                        int(time_part.get("minutes") or 0),
+                        int(time_part.get("seconds") or 0),
+                        tzinfo=timezone.utc,
+                    )
+                except (TypeError, ValueError):
+                    pass
+
+    return None
+
+
+def interval_minutes(interval):
+    start = interval_datetime(interval, "startTime", "civilStartTime", "start")
+    end = interval_datetime(interval, "endTime", "civilEndTime", "end")
+    if not start or not end:
+        return None
+
+    return round((end - start).total_seconds() / 60, 1)
+
+
+def google_health_sleep_minutes(payload):
+    total = 0
+    for data_point in google_health_data_points(payload):
+        minutes = interval_minutes(google_health_interval(data_point))
+        if minutes:
+            total += minutes
+
+    return round(total, 1) if total > 0 else None
+
+
+def google_health_workout_from_data_point(data_point):
+    exercise = data_point.get("exercise") or data_point.get("value") or {}
+    interval = google_health_interval(data_point)
+    start = interval_datetime(interval, "startTime", "civilStartTime", "start")
+    end = interval_datetime(interval, "endTime", "civilEndTime", "end")
+    duration = round((end - start).total_seconds() / 60, 1) if start and end else None
+    workout_type = (
+        exercise.get("exerciseType")
+        or exercise.get("activityType")
+        or exercise.get("name")
+        or "Workout"
+    )
+
+    return {
+        "provider_workout_id": data_point.get("name") or data_point.get("id"),
+        "workout_type": str(workout_type).replace("_", " ").title(),
+        "started_at": start.isoformat() if start else None,
+        "ended_at": end.isoformat() if end else None,
+        "duration_minutes": duration,
+        "calories": first_number(exercise.get("calories")),
+        "avg_hr": first_number(exercise.get("heartRate")),
+        "source_payload": data_point,
+    }
 
 
 def sync_fitbit_data(db, connection):
@@ -789,80 +970,62 @@ def sync_fitbit_data(db, connection):
     start = end - timedelta(days=13)
     daily_written = 0
 
+    rollups = {
+        "steps": ("steps", "steps"),
+        "calories_burned": ("total-calories-burned", "calories_burned"),
+        "active_minutes": ("active-minutes", "active_minutes"),
+        "resting_hr": ("daily-resting-heart-rate", "resting_hr"),
+        "hrv": ("daily-heart-rate-variability", "hrv"),
+        "weight_kg": ("weight", "weight_kg"),
+    }
+
     for day_offset in range(14):
         date_key = (start + timedelta(days=day_offset)).isoformat()
-        values = {"source_payload": {}}
+        values = {"source_payload": {"google_health": {}}}
 
-        activities, connection = fitbit_get(
-            db,
-            connection,
-            f"/1/user/-/activities/date/{date_key}.json",
-        )
-        summary = activities.get("summary") or {}
-        values.update({
-            "steps": int(safe_number(summary.get("steps")) or 0),
-            "calories_burned": safe_number(summary.get("caloriesOut")),
-            "active_minutes": safe_number(summary.get("fairlyActiveMinutes") or 0)
-            + safe_number(summary.get("veryActiveMinutes") or 0),
-        })
-        values["source_payload"]["activities"] = activities
+        for source_name, (data_type, target_field) in rollups.items():
+            try:
+                payload, connection = google_health_rollup(db, connection, data_type, date_key)
+                value = google_health_rollup_value(payload)
+                if value is not None:
+                    values[target_field] = int(value) if target_field == "steps" else value
+                values["source_payload"]["google_health"][source_name] = payload
+            except WearableProviderError:
+                pass
 
         try:
-            sleep, connection = fitbit_get(
+            sleep_payload, connection = google_health_list(
                 db,
                 connection,
-                f"/1.2/user/-/sleep/date/{date_key}.json",
+                "sleep",
+                f'sleep.interval.civil_start_time >= "{date_key}"',
+                50,
             )
-            sleep_summary = sleep.get("summary") or {}
-            values["sleep_minutes"] = safe_number(sleep_summary.get("totalMinutesAsleep"))
-            values["sleep_score"] = fitbit_sleep_score(sleep)
-            values["source_payload"]["sleep"] = sleep
-        except WearableProviderError:
-            pass
-
-        try:
-            heart, connection = fitbit_get(
-                db,
-                connection,
-                f"/1/user/-/activities/heart/date/{date_key}/1d.json",
-            )
-            values["resting_hr"] = fitbit_resting_hr(heart)
-            values["source_payload"]["heart"] = heart
-        except WearableProviderError:
-            pass
-
-        try:
-            weight, connection = fitbit_get(
-                db,
-                connection,
-                f"/1/user/-/body/log/weight/date/{date_key}.json",
-            )
-            weight_logs = weight.get("weight") or []
-            if weight_logs:
-                values["weight_kg"] = safe_number(weight_logs[-1].get("weight"))
-                values["source_payload"]["weight"] = weight
+            sleep_minutes = google_health_sleep_minutes(sleep_payload)
+            if sleep_minutes is not None:
+                values["sleep_minutes"] = sleep_minutes
+            values["source_payload"]["google_health"]["sleep"] = sleep_payload
         except WearableProviderError:
             pass
 
         upsert_daily_metric(db, connection.user_id, FITBIT_PROVIDER, date_key, values)
         daily_written += 1
 
-    workouts_payload, connection = fitbit_get(
-        db,
-        connection,
-        "/1/user/-/activities/list.json",
-        {
-            "afterDate": start.isoformat(),
-            "sort": "desc",
-            "offset": 0,
-            "limit": 20,
-        },
-    )
-    workouts = workouts_payload.get("activities") or []
     workout_written = 0
-    for workout in workouts:
-        if upsert_fitbit_workout(db, connection.user_id, workout):
-            workout_written += 1
+    try:
+        workouts_payload, connection = google_health_list(
+            db,
+            connection,
+            "exercise",
+            f'exercise.interval.civil_start_time >= "{start.isoformat()}"',
+            100,
+        )
+        for data_point in google_health_data_points(workouts_payload):
+            workout = google_health_workout_from_data_point(data_point)
+            if upsert_fitbit_workout(db, connection.user_id, workout):
+                workout_written += 1
+    except WearableProviderError:
+        pass
 
     connection.last_synced_at = utcnow_iso()
     db.commit()
