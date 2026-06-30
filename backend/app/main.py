@@ -426,6 +426,102 @@ def diet_score_from_summary(summary, targets):
     return round(sum(scores) / len(scores))
 
 
+def provider_label(provider):
+    return {
+        WHOOP_PROVIDER: "WHOOP",
+        FITBIT_PROVIDER: "Fitbit via Google Health",
+    }.get(provider or "", provider or "Wearable")
+
+
+def build_wearable_summary(db, profile_id):
+    provider_summaries = []
+
+    for provider in [WHOOP_PROVIDER, FITBIT_PROVIDER]:
+        summary = latest_wearable_summary(db, profile_id, provider)
+        summary["provider"] = provider
+        summary["label"] = provider_label(provider)
+        provider_summaries.append(summary)
+
+    connected_summaries = [
+        summary
+        for summary in provider_summaries
+        if summary.get("connected")
+    ]
+
+    if not connected_summaries:
+        return {
+            "connected": False,
+            "provider": None,
+            "label": None,
+            "providers": provider_summaries,
+            "latest_metrics": None,
+            "latest_workout": None,
+            "sleep_minutes": None,
+            "recovery_score": None,
+            "strain": None,
+            "resting_hr": None,
+            "steps": None,
+            "active_minutes": None,
+            "calories_burned": None,
+            "readiness_status": None,
+            "readiness_score": None,
+            "recommendation": "Connect WHOOP or Fitbit to unlock adaptive training insights.",
+        }
+
+    selected = sorted(
+        connected_summaries,
+        key=lambda item: item.get("last_synced_at") or "",
+        reverse=True,
+    )[0]
+    metrics = selected.get("latest_metrics") or {}
+    workout = selected.get("latest_workout")
+    recommendation_parts = []
+
+    if metrics.get("sleep_minutes"):
+        sleep_hours = round(float(metrics["sleep_minutes"]) / 60, 1)
+        recommendation_parts.append(f"Latest sleep is {sleep_hours}h")
+
+    if metrics.get("recovery_score") is not None:
+        recommendation_parts.append(f"recovery is {round(float(metrics['recovery_score']))}%")
+
+    if metrics.get("strain") is not None:
+        recommendation_parts.append(f"strain is {metrics['strain']}")
+
+    if metrics.get("steps") is not None:
+        recommendation_parts.append(f"steps are {int(metrics['steps'])}")
+
+    recommendation = (
+        f"{provider_label(selected['provider'])} synced. "
+        + ", ".join(recommendation_parts)
+        + "."
+        if recommendation_parts
+        else f"{provider_label(selected['provider'])} is connected. Sync recent data to unlock insights."
+    )
+
+    return {
+        "connected": True,
+        "provider": selected["provider"],
+        "label": provider_label(selected["provider"]),
+        "providers": provider_summaries,
+        "last_synced_at": selected.get("last_synced_at"),
+        "latest_metrics": metrics or None,
+        "latest_workout": workout,
+        "sleep_minutes": metrics.get("sleep_minutes"),
+        "sleep_score": metrics.get("sleep_score"),
+        "recovery_score": metrics.get("recovery_score"),
+        "hrv": metrics.get("hrv"),
+        "strain": metrics.get("strain"),
+        "resting_hr": metrics.get("resting_hr"),
+        "steps": metrics.get("steps"),
+        "active_minutes": metrics.get("active_minutes"),
+        "calories_burned": metrics.get("calories_burned"),
+        "weight_kg": metrics.get("weight_kg"),
+        "readiness_status": None,
+        "readiness_score": None,
+        "recommendation": recommendation,
+    }
+
+
 def workout_summary_for_date(db, profile_id, log_date):
     sessions = db.query(models.WorkoutSession).filter(
         models.WorkoutSession.profile_id == profile_id,
@@ -1036,6 +1132,7 @@ def get_trainer_report(
     )
 
     progress_analytics = generate_progress_analytics(profile, checkins)
+    wearable_summary = build_wearable_summary(db, profile_id)
 
     latest_checkin_data = None
 
@@ -1076,6 +1173,7 @@ def get_trainer_report(
         "latest_weekly_checkin": latest_checkin_data,
         "adaptive_recommendations": adaptive_recommendations,
         "progress_analytics": progress_analytics,
+        "wearable_summary": wearable_summary,
         "trainer_message": "This is your updated trainer report based on your profile and latest weekly check-in."
     }
 
@@ -1442,6 +1540,7 @@ def get_dashboard_summary(
 
     nutrition_today = nutrition_summary_for_date(db, profile_id, today, targets)
     workout_today = workout_summary_for_date(db, profile_id, today)
+    wearable_summary = build_wearable_summary(db, profile_id)
 
     checkins = db.query(models.ProgressCheckIn).filter(
         models.ProgressCheckIn.profile_id == profile_id
@@ -1504,6 +1603,7 @@ def get_dashboard_summary(
         },
         "weight_progress": weight_progress,
         "combined_progress": combined_progress,
+        "wearable_summary": wearable_summary,
         "explanations": {
             "calories": "Consumed calories logged for today divided by the user's goal calories.",
             "protein": "Logged protein grams divided by the daily protein target.",

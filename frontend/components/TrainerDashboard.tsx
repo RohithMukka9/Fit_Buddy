@@ -27,6 +27,8 @@ export default function TrainerDashboard({
   const analytics = trainerReport.progress_analytics || {};
   const workoutPlan = trainerReport.workout_plan;
   const firstWorkoutDay = workoutPlan?.weekly_schedule?.[0];
+  const wearableSummary =
+    dashboardSummary?.wearable_summary ?? trainerReport.wearable_summary;
 
   useEffect(() => {
     if (!profileId) {
@@ -232,6 +234,72 @@ export default function TrainerDashboard({
             accent="#3b82f6"
             spark="M0,10 Q25,15 50,30 Q75,35 100,20"
           />
+
+          <section className="col-span-12 rounded-2xl border border-white/10 bg-[#121212]/70 p-5 shadow-2xl backdrop-blur-xl lg:p-6">
+            <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+              <div>
+                <p className="text-xs font-black uppercase tracking-[0.35em] text-[#f97316]">
+                  Wearable intelligence
+                </p>
+                <h2 className="mt-2 text-2xl font-black text-white">
+                  {wearableSummary?.connected
+                    ? `${wearableSummary.label || "Wearable"} synced`
+                    : "Connect your wearable"}
+                </h2>
+                <p className="mt-2 max-w-3xl text-sm leading-6 text-[#c5c9ac]">
+                  {wearableSummary?.recommendation ||
+                    "Connect WHOOP or Fitbit to bring sleep, recovery, steps, active minutes, calories, and detected workouts into Fit Buddy."}
+                </p>
+              </div>
+              <Link
+                href="/profile"
+                className="inline-flex items-center justify-center gap-2 rounded-xl border border-[#f97316]/40 px-5 py-3 text-sm font-black text-[#ffad6f] transition hover:bg-[#f97316] hover:text-white"
+              >
+                <span className="material-symbols-outlined text-lg">
+                  monitor_heart
+                </span>
+                Manage integrations
+              </Link>
+            </div>
+
+            <div className="mt-5 grid gap-3 md:grid-cols-4">
+              <WearableTile
+                label="Sleep"
+                value={formatSleep(wearableSummary?.sleep_minutes)}
+                icon="bedtime"
+                color="#60a5fa"
+              />
+              <WearableTile
+                label="Recovery"
+                value={formatOptionalMetric(wearableSummary?.recovery_score, "%")}
+                icon="favorite"
+                color="#4edea3"
+              />
+              <WearableTile
+                label="Activity"
+                value={
+                  wearableSummary?.steps
+                    ? `${Math.round(Number(wearableSummary.steps)).toLocaleString()} steps`
+                    : formatOptionalMetric(wearableSummary?.active_minutes, " min")
+                }
+                icon="directions_run"
+                color="#f97316"
+              />
+              <WearableTile
+                label="Latest workout"
+                value={
+                  wearableSummary?.latest_workout
+                    ? `${formatOptionalMetric(
+                        wearableSummary.latest_workout.duration_minutes,
+                        " min",
+                      )}`
+                    : "Not detected"
+                }
+                icon="fitness_center"
+                color="#caf300"
+              />
+            </div>
+          </section>
 
           <section className="col-span-12 rounded-2xl border border-white/10 bg-[#121212]/70 p-5 shadow-2xl backdrop-blur-xl lg:col-span-8 lg:p-6">
             <div className="mb-6 flex items-center justify-between gap-4">
@@ -560,6 +628,37 @@ function SummaryBar({
   );
 }
 
+function WearableTile({
+  label,
+  value,
+  icon,
+  color,
+}: {
+  label: string;
+  value: string;
+  icon: string;
+  color: string;
+}) {
+  return (
+    <div className="rounded-xl border border-white/10 bg-black/20 p-4">
+      <div className="flex items-center gap-3">
+        <div
+          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full"
+          style={{ backgroundColor: `${color}20`, color }}
+        >
+          <span className="material-symbols-outlined text-[22px]">{icon}</span>
+        </div>
+        <div className="min-w-0">
+          <p className="text-xs font-black uppercase tracking-wide text-[#c5c9ac]">
+            {label}
+          </p>
+          <p className="mt-1 truncate text-lg font-black text-white">{value}</p>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function ProgressStat({
   icon,
   label,
@@ -618,6 +717,27 @@ function formatSigned(value: any) {
 
   const number = Number(value);
   return `${number > 0 ? "+" : ""}${number.toFixed(1)}`;
+}
+
+function formatOptionalMetric(value: any, suffix = "") {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) {
+    return "Not synced";
+  }
+
+  const number = Number(value);
+  const formatted = number > 100 ? Math.round(number).toLocaleString() : formatValue(number);
+  return `${formatted}${suffix}`;
+}
+
+function formatSleep(value: any) {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) {
+    return "Not synced";
+  }
+
+  const totalMinutes = Number(value);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = Math.round(totalMinutes % 60);
+  return `${hours}h ${minutes}m`;
 }
 
 function getBmiCategory(value: any) {
