@@ -33,6 +33,10 @@ export default function TrainerDashboard({
     dashboardSummary?.adaptive_workout ??
     trainerReport.adaptive_workout ??
     workoutPlan?.adaptive_workout;
+  const adaptiveDiet =
+    dashboardSummary?.adaptive_diet ??
+    trainerReport.adaptive_diet ??
+    trainerReport.diet_plan?.adaptive_diet;
 
   useEffect(() => {
     if (!profileId) {
@@ -56,7 +60,9 @@ export default function TrainerDashboard({
     dashboardSummary?.nutrition_targets?.protein_g ?? diet?.macros?.protein_g ?? 0,
   );
   const caloriesTarget = Number(
-    dashboardSummary?.nutrition_targets?.calories ?? fitness?.goal_calories ?? diet?.daily_calories ?? 0,
+    adaptiveDiet?.applied
+      ? adaptiveDiet.final_calories
+      : dashboardSummary?.nutrition_targets?.calories ?? fitness?.goal_calories ?? diet?.daily_calories ?? 0,
   );
   const caloriesNow = Number(dashboardSummary?.today_summary?.calories?.current ?? 0);
   const proteinNow = Number(dashboardSummary?.today_summary?.protein?.current ?? 0);
@@ -419,9 +425,11 @@ export default function TrainerDashboard({
               />
             </div>
             <p className="mt-6 rounded-xl border border-white/10 bg-black/20 p-4 text-xs leading-5 text-[#c5c9ac]">
-              Calories, protein, carbs, fats, and water come from today's
-              nutrition logs. Workout progress comes from completed exercises in
-              today's completed workout sessions.
+              {adaptiveDiet?.applied
+                ? `Smart target: ${adaptiveDiet.base_calories} kcal base ${
+                    adaptiveDiet.wearable_adjustment >= 0 ? "+" : ""
+                  }${adaptiveDiet.wearable_adjustment} wearable adjustment = ${adaptiveDiet.final_calories} kcal. ${adaptiveDiet.reason}`
+                : "Calories, protein, carbs, fats, and water come from today's nutrition logs. Workout progress comes from completed exercises in today's completed workout sessions."}
             </p>
 
             <Link

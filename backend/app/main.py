@@ -88,6 +88,9 @@ def ensure_schema_columns():
             "actual_sets": "INTEGER",
             "actual_reps": "VARCHAR",
         },
+        "wearable_workouts": {
+            "matched_fitbuddy_session_id": "INTEGER",
+        },
     }
 
     inspector = inspect(engine)
@@ -682,6 +685,230 @@ def build_adaptive_workout_metadata(readiness):
     }
 
 
+def parse_datetime(value):
+    if not value:
+        return None
+
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def workout_type_matches(wearable_type, planned_type):
+    wearable = str(wearable_type or "").lower()
+    planned = str(planned_type or "").lower()
+
+    if not wearable or not planned:
+        return True
+
+    strength_words = ["strength", "weight", "lifting", "workout", "training"]
+    cardio_words = ["cardio", "run", "cycle", "bike", "walk", "hiit", "interval"]
+
+    if any(word in wearable for word in strength_words) and any(
+        word in planned for word in ["push", "pull", "legs", "full", "strength", "body"]
+    ):
+        return True
+
+    if any(word in wearable for word in cardio_words) and any(
+        word in planned for word in ["cardio", "hiit", "endurance", "conditioning"]
+    ):
+        return True
+
+    return False
+
+
+def next_uncompleted_workout_day(db, profile_id, workout_plan, workout_date):
+    schedule = workout_plan.get("weekly_schedule") or []
+    if not schedule:
+        return None
+
+    completed = {
+        session.workout_day
+        for session in db.query(models.WorkoutSession).filter(
+            models.WorkoutSession.profile_id == profile_id,
+            models.WorkoutSession.status == "completed",
+        ).all()
+    }
+
+    today_session = db.query(models.WorkoutSession).filter(
+        models.WorkoutSession.profile_id == profile_id,
+        models.WorkoutSession.workout_date == workout_date,
+        models.WorkoutSession.status == "completed",
+    ).first()
+    if today_session:
+        return None
+
+    for day in schedule:
+        if day.get("day") not in completed:
+            return day
+
+    return None
+
+
+def auto_match_wearable_workouts(db, profile, workout_plan):
+    today = today_iso()
+    next_day = next_uncompleted_workout_day(db, profile.id, workout_plan, today)
+    unmatched = db.query(models.WearableWorkout).filter(
+        models.WearableWorkout.user_id == profile.id,
+        models.WearableWorkout.matched_fitbuddy_session_id.is_(None),
+    ).order_by(
+        models.WearableWorkout.started_at.desc(),
+    ).limit(10).all()
+    detected = []
+    auto_completed = []
+
+    for wearable_workout in unmatched:
+        started = parse_datetime(wearable_workout.started_at)
+        workout_date = started.date().isoformat() if started else today
+        is_today = workout_date == today
+        duration = safe_float(wearable_workout.duration_minutes) or 0
+        calories = safe_float(wearable_workout.calories) or 0
+        confidence = "low"
+        reasons = []
+
+        if is_today:
+            reasons.append("detected today")
+        if duration >= 30:
+            reasons.append(f"{round(duration)} min duration")
+        if calories >= 120:
+            reasons.append(f"{round(calories)} kcal")
+        if next_day and workout_type_matches(wearable_workout.workout_type, next_day.get("type")):
+            reasons.append("matches planned training type")
+
+        if is_today and duration >= 30 and next_day:
+            confidence = "high" if workout_type_matches(wearable_workout.workout_type, next_day.get("type")) else "medium"
+        elif is_today and duration >= 20:
+            confidence = "medium"
+
+        item = {
+            "provider": wearable_workout.provider,
+            "workout_type": wearable_workout.workout_type,
+            "started_at": wearable_workout.started_at,
+            "duration_minutes": wearable_workout.duration_minutes,
+            "calories": wearable_workout.calories,
+            "avg_hr": wearable_workout.avg_hr,
+            "confidence": confidence,
+            "reason": ", ".join(reasons) or "wearable workout detected",
+        }
+
+        if confidence == "high" and next_day:
+            exercises = next_day.get("exercises") or []
+            session = models.WorkoutSession(
+                profile_id=profile.id,
+                workout_day=next_day.get("day") or "Wearable Workout",
+                workout_type=next_day.get("type") or wearable_workout.workout_type or "Workout",
+                location="Wearable",
+                status="completed",
+                workout_date=workout_date,
+                started_at=wearable_workout.started_at,
+                completed_at=wearable_workout.ended_at or utcnow_iso(),
+            )
+            db.add(session)
+            db.commit()
+            db.refresh(session)
+
+            for exercise in exercises:
+                db.add(models.ExerciseLog(
+                    session_id=session.id,
+                    exercise_name=exercise.get("name"),
+                    sets=int(exercise.get("sets") or 0),
+                    reps=str(exercise.get("reps") or ""),
+                    actual_sets=int(exercise.get("sets") or 0),
+                    actual_reps=str(exercise.get("reps") or ""),
+                    completed=1,
+                    notes=(
+                        f"Auto-completed from {provider_label(wearable_workout.provider)} "
+                        f"workout: {round(duration)} min, {round(calories)} kcal."
+                    ),
+                ))
+
+            wearable_workout.matched_fitbuddy_session_id = session.id
+            db.commit()
+            item["matched_fitbuddy_session_id"] = session.id
+            auto_completed.append(item)
+            next_day = None
+        else:
+            detected.append(item)
+
+    return {
+        "auto_completed": auto_completed,
+        "pending_confirmation": detected,
+        "auto_completed_count": len(auto_completed),
+        "pending_count": len(detected),
+    }
+
+
+def build_adaptive_diet_metadata(profile, targets, wearable_summary):
+    base_calories = int(round(targets.get("calories") or 0))
+    base_carbs = safe_float(targets.get("carbs_g")) or 0
+    protein = safe_float(targets.get("protein_g")) or 0
+    fats = safe_float(targets.get("fats_g")) or 0
+    calories_burned = safe_float(wearable_summary.get("calories_burned")) or 0
+    active_minutes = safe_float(wearable_summary.get("active_minutes")) or 0
+    steps = safe_float(wearable_summary.get("steps")) or 0
+    workout_calories = safe_float((wearable_summary.get("latest_workout") or {}).get("calories")) or 0
+    readiness = wearable_summary.get("readiness") or {}
+    status = readiness.get("readiness_status")
+    goal = str(profile.goal or "").lower()
+    adjustment = 0
+    reasons = []
+
+    activity_score = 0
+    if steps >= 10000:
+        activity_score += 1
+        reasons.append("high step count")
+    if active_minutes >= 45:
+        activity_score += 1
+        reasons.append("high active minutes")
+    if workout_calories >= 250:
+        activity_score += 1
+        reasons.append("wearable workout calories")
+    elif calories_burned >= 2800:
+        activity_score += 1
+        reasons.append("higher daily calorie burn")
+
+    if "bodybuilding" in goal or "muscle" in goal:
+        adjustment = 100 + (75 * activity_score)
+        if status == "red":
+            adjustment = min(adjustment, 100)
+            reasons.append("recovery is low, so calories are not pushed aggressively")
+    elif "lose" in goal or "weight loss" in goal:
+        if activity_score >= 2:
+            adjustment = 100
+            reasons.append("activity is high enough to support recovery")
+        elif status == "red":
+            adjustment = 0
+            reasons.append("poor recovery, avoid deeper calorie cuts")
+        else:
+            adjustment = 0
+            reasons.append("keep the base deficit and increase walking before cutting more")
+    else:
+        adjustment = 50 * activity_score
+        if status == "red":
+            adjustment = min(adjustment, 50)
+            reasons.append("recovery is low")
+
+    adjustment = int(max(-100, min(adjustment, 300)))
+    final_calories = base_calories + adjustment
+    carb_adjustment = round(adjustment / 4, 1)
+
+    return {
+        "applied": bool(wearable_summary.get("connected")),
+        "base_calories": base_calories,
+        "wearable_adjustment": adjustment if wearable_summary.get("connected") else 0,
+        "final_calories": final_calories if wearable_summary.get("connected") else base_calories,
+        "protein_g": protein,
+        "carbs_g": round(max(base_carbs + carb_adjustment, 0), 1)
+        if wearable_summary.get("connected")
+        else base_carbs,
+        "fats_g": fats,
+        "reason": "; ".join(reasons) if wearable_summary.get("connected") and reasons else (
+            "Connect and sync a wearable to personalize calorie and carb targets."
+        ),
+    }
+
+
 def build_wearable_summary(db, profile_id):
     provider_summaries = []
 
@@ -1260,12 +1487,14 @@ def get_workout_plan(
     )
     readiness = build_readiness_summary(db, profile_id)
     workout_plan["adaptive_workout"] = build_adaptive_workout_metadata(readiness)
+    wearable_workout_detection = auto_match_wearable_workouts(db, profile, workout_plan)
 
     return {
         "name": profile.name,
         "goal": profile.goal,
         "experience_level": profile.experience_level,
         "workout_plan": workout_plan,
+        "wearable_workout_detection": wearable_workout_detection,
         "wearable_summary": build_wearable_summary(db, profile_id),
     }
 
@@ -1310,12 +1539,18 @@ def get_diet_plan(
         profile.experience_level,
         db
     )
+    targets = build_targets(profile, db)["nutrition_targets"]
+    wearable_summary = build_wearable_summary(db, profile_id)
+    adaptive_diet = build_adaptive_diet_metadata(profile, targets, wearable_summary)
+    diet_plan["adaptive_diet"] = adaptive_diet
 
     return {
         "name": profile.name,
         "goal": profile.goal,
         "diet_preference": profile.diet_preference,
-        "diet_plan": diet_plan
+        "diet_plan": diet_plan,
+        "adaptive_diet": adaptive_diet,
+        "wearable_summary": wearable_summary,
     }
 
 
@@ -1397,6 +1632,10 @@ def get_trainer_report(
         wearable_summary.get("readiness") or {},
     )
     workout_plan["adaptive_workout"] = adaptive_workout
+    wearable_workout_detection = auto_match_wearable_workouts(db, profile, workout_plan)
+    targets = build_targets(profile, db)["nutrition_targets"]
+    adaptive_diet = build_adaptive_diet_metadata(profile, targets, wearable_summary)
+    diet_plan["adaptive_diet"] = adaptive_diet
 
     latest_checkin_data = None
 
@@ -1434,7 +1673,9 @@ def get_trainer_report(
         },
         "workout_plan": workout_plan,
         "adaptive_workout": adaptive_workout,
+        "wearable_workout_detection": wearable_workout_detection,
         "diet_plan": diet_plan,
+        "adaptive_diet": adaptive_diet,
         "latest_weekly_checkin": latest_checkin_data,
         "adaptive_recommendations": adaptive_recommendations,
         "progress_analytics": progress_analytics,
@@ -1802,6 +2043,14 @@ def get_dashboard_summary(
     targets_data = build_targets(profile, db)
     targets = targets_data["nutrition_targets"]
     today = today_iso()
+    workout_plan = generate_workout_plan(
+        profile.goal,
+        profile.experience_level,
+        profile.workout_days,
+        db,
+        "Gym",
+    )
+    wearable_workout_detection = auto_match_wearable_workouts(db, profile, workout_plan)
 
     nutrition_today = nutrition_summary_for_date(db, profile_id, today, targets)
     workout_today = workout_summary_for_date(db, profile_id, today)
@@ -1809,6 +2058,7 @@ def get_dashboard_summary(
     adaptive_workout = build_adaptive_workout_metadata(
         wearable_summary.get("readiness") or {},
     )
+    adaptive_diet = build_adaptive_diet_metadata(profile, targets, wearable_summary)
 
     checkins = db.query(models.ProgressCheckIn).filter(
         models.ProgressCheckIn.profile_id == profile_id
@@ -1873,6 +2123,8 @@ def get_dashboard_summary(
         "combined_progress": combined_progress,
         "wearable_summary": wearable_summary,
         "adaptive_workout": adaptive_workout,
+        "wearable_workout_detection": wearable_workout_detection,
+        "adaptive_diet": adaptive_diet,
         "explanations": {
             "calories": "Consumed calories logged for today divided by the user's goal calories.",
             "protein": "Logged protein grams divided by the daily protein target.",
@@ -2057,10 +2309,19 @@ def sync_whoop(
             status_code=502,
             detail=str(exc),
         ) from exc
+    workout_plan = generate_workout_plan(
+        profile.goal,
+        profile.experience_level,
+        profile.workout_days,
+        db,
+        "Gym",
+    )
+    wearable_workout_detection = auto_match_wearable_workouts(db, profile, workout_plan)
 
     return {
         **result,
         "status": latest_wearable_summary(db, profile.id, WHOOP_PROVIDER),
+        "wearable_workout_detection": wearable_workout_detection,
     }
 
 
@@ -2088,10 +2349,19 @@ def sync_fitbit(
             status_code=502,
             detail=str(exc),
         ) from exc
+    workout_plan = generate_workout_plan(
+        profile.goal,
+        profile.experience_level,
+        profile.workout_days,
+        db,
+        "Gym",
+    )
+    wearable_workout_detection = auto_match_wearable_workouts(db, profile, workout_plan)
 
     return {
         **result,
         "status": latest_wearable_summary(db, profile.id, FITBIT_PROVIDER),
+        "wearable_workout_detection": wearable_workout_detection,
     }
 
 

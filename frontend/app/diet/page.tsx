@@ -28,6 +28,7 @@ export default function DietPage() {
   const router = useRouter();
   const [profileId, setProfileId] = useState<number | null>(null);
   const [dietPlan, setDietPlan] = useState<any>(null);
+  const [adaptiveDiet, setAdaptiveDiet] = useState<any>(null);
   const [nutritionSummary, setNutritionSummary] = useState<any>(null);
   const [selectedDay, setSelectedDay] = useState(1);
   const [mealCount, setMealCount] = useState(4);
@@ -74,6 +75,7 @@ export default function DietPage() {
 
         const reportData = await reportResponse.json();
         setDietPlan(reportData.diet_plan);
+        setAdaptiveDiet(reportData.adaptive_diet || reportData.diet_plan?.adaptive_diet || null);
 
         const firstDay = reportData.diet_plan?.daily_meal_suggestions?.[0]?.day_number;
         if (firstDay) {
@@ -255,12 +257,19 @@ export default function DietPage() {
     [dayOptions, selectedDay],
   );
 
-  const targets = nutritionSummary?.targets || {
+  const baseTargets = nutritionSummary?.targets || {
     calories: dietPlan?.daily_calories ?? 0,
     protein_g: dietPlan?.macros?.protein_g ?? 0,
     carbs_g: dietPlan?.macros?.carbs_g ?? 0,
     fats_g: dietPlan?.macros?.fats_g ?? 0,
     water_liters: 0,
+  };
+  const targets = {
+    ...baseTargets,
+    calories: adaptiveDiet?.applied ? adaptiveDiet.final_calories : baseTargets.calories,
+    protein_g: adaptiveDiet?.protein_g ?? baseTargets.protein_g,
+    carbs_g: adaptiveDiet?.applied ? adaptiveDiet.carbs_g : baseTargets.carbs_g,
+    fats_g: adaptiveDiet?.fats_g ?? baseTargets.fats_g,
   };
   const plannedMeals = useMemo(
     () => buildBalancedPlannedMeals(selectedPlan, selectedMealTypes, targets),
@@ -341,6 +350,8 @@ export default function DietPage() {
               ))}
             </div>
           </section>
+
+          <AdaptiveDietBanner adaptiveDiet={adaptiveDiet} />
 
           <div className="grid gap-5 lg:grid-cols-5">
             <MetricCard label="Calories" metric={metrics.calories} target={targets.calories} unit="kcal" color="#caf300" />
@@ -450,6 +461,64 @@ function MetricCard({
         {percent}%
       </p>
     </section>
+  );
+}
+
+function AdaptiveDietBanner({ adaptiveDiet }: { adaptiveDiet: any }) {
+  if (!adaptiveDiet) {
+    return null;
+  }
+
+  return (
+    <section className="mb-5 rounded-2xl border border-[#f97316]/30 bg-[#f97316]/10 p-5 shadow-2xl">
+      <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex items-start gap-3">
+          <span className="material-symbols-rounded text-3xl text-[#f97316]">
+            local_fire_department
+          </span>
+          <div>
+            <h2 className="text-xl font-black text-white">
+              Smart diet adjustment
+            </h2>
+            <p className="mt-1 max-w-3xl text-sm leading-6 text-[#c5c9ac]">
+              {adaptiveDiet.reason ||
+                "Sync a wearable to personalize calories and carbs from activity and recovery."}
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-3 gap-3 text-center">
+          <DietAdjustTile label="Base" value={`${adaptiveDiet.base_calories || 0}`} />
+          <DietAdjustTile
+            label="Wearable"
+            value={`${adaptiveDiet.wearable_adjustment > 0 ? "+" : ""}${adaptiveDiet.wearable_adjustment || 0}`}
+          />
+          <DietAdjustTile label="Final" value={`${adaptiveDiet.final_calories || adaptiveDiet.base_calories || 0}`} accent />
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function DietAdjustTile({
+  label,
+  value,
+  accent = false,
+}: {
+  label: string;
+  value: string;
+  accent?: boolean;
+}) {
+  return (
+    <div className="rounded-xl border border-white/10 bg-black/25 px-4 py-3">
+      <p className="text-xs font-bold uppercase tracking-wide text-[#c5c9ac]">
+        {label}
+      </p>
+      <p className={`mt-1 text-2xl font-black ${accent ? "text-[#caf300]" : "text-white"}`}>
+        {value}
+      </p>
+      <p className="text-xs text-[#8f9378]">kcal</p>
+    </div>
   );
 }
 

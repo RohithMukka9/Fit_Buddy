@@ -23,6 +23,7 @@ export default function WorkoutsPage() {
   const [location, setLocation] = useState("Gym");
   const [profileId, setProfileId] = useState<number | null>(null);
   const [workoutSessions, setWorkoutSessions] = useState<any[]>([]);
+  const [wearableDetection, setWearableDetection] = useState<any>(null);
   const [completedDays, setCompletedDays] = useState<Record<string, boolean>>({});
   const [editingDays, setEditingDays] = useState<Record<string, boolean>>({});
   const [exerciseInputs, setExerciseInputs] = useState<Record<string, ExerciseInput>>({});
@@ -64,6 +65,7 @@ export default function WorkoutsPage() {
 
         const reportData = await reportResponse.json();
         setWorkoutPlan(reportData.workout_plan);
+        setWearableDetection(reportData.wearable_workout_detection || null);
 
         const sessionsResponse = await fetch(
           apiUrl(`/workout-sessions/${meData.id}`),
@@ -138,6 +140,7 @@ export default function WorkoutsPage() {
 
     if (response.ok && nextPlan?.weekly_schedule) {
       setWorkoutPlan(nextPlan);
+      setWearableDetection(data?.wearable_workout_detection || null);
       hydrateSessionState(nextPlan.weekly_schedule || [], workoutSessions);
       setEditingDays({});
     }
@@ -264,6 +267,8 @@ export default function WorkoutsPage() {
 	          </section>
 
 	          <AdaptiveWorkoutBanner adaptiveWorkout={adaptiveWorkout} />
+
+	          <WearableDetectionBanner detection={wearableDetection} />
 
 	          <WeeklyProgress schedule={schedule} inputs={exerciseInputs} />
 
@@ -405,6 +410,74 @@ function AdaptiveWorkoutBanner({ adaptiveWorkout }: { adaptiveWorkout: any }) {
   );
 }
 
+function WearableDetectionBanner({ detection }: { detection: any }) {
+  if (!detection) {
+    return null;
+  }
+
+  const autoCompleted = detection.auto_completed || [];
+  const pending = detection.pending_confirmation || [];
+
+  if (autoCompleted.length === 0 && pending.length === 0) {
+    return null;
+  }
+
+  return (
+    <section className="mb-5 rounded-2xl border border-[#f97316]/30 bg-[#f97316]/10 p-5 shadow-2xl">
+      <div className="flex items-start gap-3">
+        <span className="material-symbols-rounded text-3xl text-[#f97316]">
+          sensors
+        </span>
+        <div className="min-w-0 flex-1">
+          <h2 className="text-lg font-black text-white">
+            Wearable workout detection
+          </h2>
+          <p className="mt-1 text-sm leading-6 text-[#c5c9ac]">
+            High-confidence wearable workouts can auto-complete today&apos;s
+            current Fit Buddy workout. Medium-confidence workouts are shown here
+            for review.
+          </p>
+
+          {autoCompleted.length > 0 && (
+            <div className="mt-4 rounded-xl border border-[#4edea3]/30 bg-[#4edea3]/10 p-4">
+              <p className="font-black text-[#8ff8c8]">
+                Auto-completed {autoCompleted.length} workout
+                {autoCompleted.length === 1 ? "" : "s"}
+              </p>
+              {autoCompleted.map((item: any, index: number) => (
+                <p key={`${item.started_at}-${index}`} className="mt-1 text-sm text-[#c5c9ac]">
+                  {item.workout_type || "Workout"} • {formatOptionalNumber(item.duration_minutes)} min • {item.reason}
+                </p>
+              ))}
+            </div>
+          )}
+
+          {pending.length > 0 && (
+            <div className="mt-4 grid gap-3 md:grid-cols-2">
+              {pending.slice(0, 4).map((item: any, index: number) => (
+                <div
+                  key={`${item.started_at}-${index}`}
+                  className="rounded-xl border border-white/10 bg-black/25 p-4"
+                >
+                  <p className="font-black text-white">
+                    {item.workout_type || "Detected workout"}
+                  </p>
+                  <p className="mt-1 text-sm text-[#c5c9ac]">
+                    {formatOptionalNumber(item.duration_minutes)} min • {formatOptionalNumber(item.calories)} kcal
+                  </p>
+                  <p className="mt-2 text-xs font-bold uppercase tracking-wide text-[#8f9378]">
+                    {item.confidence} confidence: {item.reason}
+                  </p>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </section>
+  );
+}
+
 function RecoveryWorkoutCard({ recoveryWorkout }: { recoveryWorkout: any }) {
   return (
     <section className="rounded-2xl border border-[#fb7185]/40 bg-[#fb7185]/10 p-5 shadow-2xl lg:col-span-2">
@@ -441,6 +514,14 @@ function RecoveryWorkoutCard({ recoveryWorkout }: { recoveryWorkout: any }) {
       </div>
     </section>
   );
+}
+
+function formatOptionalNumber(value: any) {
+  if (value === null || value === undefined || Number.isNaN(Number(value))) {
+    return "0";
+  }
+
+  return String(Math.round(Number(value)));
 }
 
 function WorkoutDayCard({
