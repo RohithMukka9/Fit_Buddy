@@ -330,6 +330,31 @@ def _summarize_workout_sessions(profile, db):
     return "\n".join(lines)
 
 
+def _summarize_readiness(profile, db):
+    readiness = db.query(models.ReadinessScore).filter(
+        models.ReadinessScore.user_id == profile.id,
+    ).order_by(
+        models.ReadinessScore.date.desc(),
+        models.ReadinessScore.id.desc(),
+    ).first()
+
+    if not readiness:
+        return (
+            "Wearable Readiness: No readiness score is available yet. "
+            "Ask the user to sync WHOOP or Fitbit if they want adaptive training guidance."
+        )
+
+    return "\n".join([
+        "Wearable Readiness:",
+        f"- Date: {readiness.date}",
+        f"- Status: {readiness.readiness_status}",
+        f"- Score: {readiness.readiness_score}",
+        f"- Reason: {readiness.main_reason}",
+        f"- Workout adjustment: {readiness.workout_adjustment}",
+        f"- Diet adjustment: {readiness.diet_adjustment}",
+    ])
+
+
 def _workout_summary_for_date(profile, db, workout_date):
     sessions = db.query(models.WorkoutSession).filter(
         models.WorkoutSession.profile_id == profile.id,
@@ -451,6 +476,8 @@ Fitness Metrics:
 {_summarize_workout_plan(profile, db)}
 
 {_summarize_workout_sessions(profile, db)}
+
+{_summarize_readiness(profile, db)}
 
 {nutrition_context}
 

@@ -219,9 +219,10 @@ export default function WorkoutsPage() {
     );
   }
 
-  const schedule = workoutPlan?.weekly_schedule || [];
-  const focusedDayIndex =
-    location === "Home" ? getFocusedWorkoutDayIndex(schedule, completedDays) : -1;
+	  const schedule = workoutPlan?.weekly_schedule || [];
+	  const adaptiveWorkout = workoutPlan?.adaptive_workout;
+	  const focusedDayIndex =
+	    location === "Home" ? getFocusedWorkoutDayIndex(schedule, completedDays) : -1;
 
   return (
     <main className="min-h-screen bg-[#0a0a0a] text-[#e5e2e1]">
@@ -249,7 +250,7 @@ export default function WorkoutsPage() {
             </select>
           </header>
 
-          <section className="mb-5 rounded-2xl border border-[#caf300]/20 bg-[#caf300]/10 p-5 text-sm text-[#e5e2e1] shadow-2xl">
+	          <section className="mb-5 rounded-2xl border border-[#caf300]/20 bg-[#caf300]/10 p-5 text-sm text-[#e5e2e1] shadow-2xl">
             <div className="flex items-start gap-3">
               <span className="material-symbols-rounded text-3xl text-[#caf300]">self_improvement</span>
               <div>
@@ -260,9 +261,11 @@ export default function WorkoutsPage() {
                 </p>
               </div>
             </div>
-          </section>
+	          </section>
 
-          <WeeklyProgress schedule={schedule} inputs={exerciseInputs} />
+	          <AdaptiveWorkoutBanner adaptiveWorkout={adaptiveWorkout} />
+
+	          <WeeklyProgress schedule={schedule} inputs={exerciseInputs} />
 
           {error && (
             <section className="mb-5 rounded-2xl border border-red-400/30 bg-red-500/10 p-5 text-red-100">
@@ -285,8 +288,11 @@ export default function WorkoutsPage() {
             </section>
           )}
 
-          <div className="grid gap-5 lg:grid-cols-2">
-            {schedule.map((day: any, index: number) => {
+	          <div className="grid gap-5 lg:grid-cols-2">
+	            {adaptiveWorkout?.recovery_workout && (
+	              <RecoveryWorkoutCard recoveryWorkout={adaptiveWorkout.recovery_workout} />
+	            )}
+	            {schedule.map((day: any, index: number) => {
               const dayKey = getDayKey(day, index);
               const unlocked = isDayUnlocked(schedule, index, completedDays);
               const focusLocked = location === "Home" && index !== focusedDayIndex;
@@ -343,6 +349,95 @@ function WeeklyProgress({
       </div>
       <div className="mt-4 h-3 overflow-hidden rounded-full bg-[#353534]">
         <div className="h-full rounded-full bg-[#caf300]" style={{ width: `${totals.percent}%` }} />
+      </div>
+    </section>
+  );
+}
+
+function AdaptiveWorkoutBanner({ adaptiveWorkout }: { adaptiveWorkout: any }) {
+  if (!adaptiveWorkout) {
+    return null;
+  }
+
+  const status = adaptiveWorkout.readiness_status;
+  const color =
+    status === "green" ? "#4edea3" : status === "red" ? "#fb7185" : "#facc15";
+
+  return (
+    <section
+      className="mb-5 rounded-2xl border p-5 text-sm shadow-2xl"
+      style={{
+        borderColor: `${color}55`,
+        backgroundColor: `${color}12`,
+      }}
+    >
+      <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
+        <div className="flex items-start gap-3">
+          <span className="material-symbols-rounded text-3xl" style={{ color }}>
+            offline_bolt
+          </span>
+          <div>
+            <h2 className="text-lg font-black text-white">
+              {adaptiveWorkout.readiness_label || "Adaptive workout guidance"}
+            </h2>
+            <p className="mt-1 text-[#c5c9ac]">
+              {adaptiveWorkout.intensity_note ||
+                "Sync a wearable to unlock adaptive training guidance."}
+            </p>
+            {adaptiveWorkout.reason && (
+              <p className="mt-2 text-xs font-bold uppercase tracking-wide text-[#8f9378]">
+                Reason: {adaptiveWorkout.reason}
+              </p>
+            )}
+          </div>
+        </div>
+        <div className="rounded-xl border border-white/10 bg-black/25 px-4 py-3 text-center">
+          <p className="text-xs font-bold uppercase tracking-wide text-[#c5c9ac]">
+            Volume
+          </p>
+          <p className="text-2xl font-black" style={{ color }}>
+            {adaptiveWorkout.volume_adjustment_percent > 0 ? "+" : ""}
+            {adaptiveWorkout.volume_adjustment_percent ?? 0}%
+          </p>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+function RecoveryWorkoutCard({ recoveryWorkout }: { recoveryWorkout: any }) {
+  return (
+    <section className="rounded-2xl border border-[#fb7185]/40 bg-[#fb7185]/10 p-5 shadow-2xl lg:col-span-2">
+      <div className="flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
+        <div>
+          <p className="text-sm font-bold uppercase tracking-wide text-[#fb7185]">
+            Recovery replacement
+          </p>
+          <h2 className="mt-1 text-2xl font-black text-white">
+            {recoveryWorkout.type || "Recovery / Mobility"}
+          </h2>
+        </div>
+        <span className="rounded-full bg-[#fb7185]/15 px-4 py-2 text-sm font-black text-[#fecdd3]">
+          {recoveryWorkout.duration_min || 30} min
+        </span>
+      </div>
+      <div className="mt-5 grid gap-3 md:grid-cols-2">
+        {(recoveryWorkout.exercises || []).map((exercise: any, index: number) => (
+          <div
+            key={`${exercise.name}-${index}`}
+            className="rounded-xl border border-white/10 bg-black/25 p-4"
+          >
+            <p className="font-black text-white">{exercise.name}</p>
+            <p className="mt-1 text-sm text-[#c5c9ac]">
+              {exercise.sets} x {exercise.reps}
+            </p>
+            {exercise.notes && (
+              <p className="mt-2 text-xs leading-5 text-[#8f9378]">
+                {exercise.notes}
+              </p>
+            )}
+          </div>
+        ))}
       </div>
     </section>
   );

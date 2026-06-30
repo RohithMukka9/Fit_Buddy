@@ -433,6 +433,255 @@ def provider_label(provider):
     }.get(provider or "", provider or "Wearable")
 
 
+def safe_float(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def latest_metric_for_user(db, profile_id):
+    return db.query(models.WearableDailyMetric).filter(
+        models.WearableDailyMetric.user_id == profile_id,
+    ).order_by(
+        models.WearableDailyMetric.date.desc(),
+        models.WearableDailyMetric.id.desc(),
+    ).first()
+
+
+def wearable_metric_baselines(db, profile_id, before_date):
+    metrics = db.query(models.WearableDailyMetric).filter(
+        models.WearableDailyMetric.user_id == profile_id,
+        models.WearableDailyMetric.date < before_date,
+    ).order_by(
+        models.WearableDailyMetric.date.desc(),
+    ).limit(14).all()
+
+    def average(field):
+        values = [
+            safe_float(getattr(metric, field, None))
+            for metric in metrics
+            if safe_float(getattr(metric, field, None)) is not None
+        ]
+        return round(sum(values) / len(values), 1) if values else None
+
+    return {
+        "hrv": average("hrv"),
+        "resting_hr": average("resting_hr"),
+        "strain": average("strain"),
+        "sleep_minutes": average("sleep_minutes"),
+    }
+
+
+def readiness_label(status):
+    return {
+        "green": "Green Day",
+        "yellow": "Yellow Day",
+        "red": "Red Day",
+    }.get(status, None)
+
+
+def calculate_readiness_from_metric(db, profile_id, metric):
+    if not metric:
+        return {
+            "connected": False,
+            "readiness_status": None,
+            "readiness_label": None,
+            "readiness_score": None,
+            "main_reason": "No wearable data has been synced yet.",
+            "workout_adjustment": "Follow the planned workout until wearable readiness is available.",
+            "diet_adjustment": "Keep today close to your planned calories, protein, and hydration targets.",
+            "signals": {},
+        }
+
+    sleep_minutes = safe_float(metric.sleep_minutes)
+    recovery = safe_float(metric.recovery_score)
+    strain = safe_float(metric.strain)
+    resting_hr = safe_float(metric.resting_hr)
+    hrv = safe_float(metric.hrv)
+    baselines = wearable_metric_baselines(db, profile_id, metric.date)
+    signals = {
+        "date": metric.date,
+        "provider": metric.provider,
+        "sleep_minutes": sleep_minutes,
+        "recovery_score": recovery,
+        "strain": strain,
+        "resting_hr": resting_hr,
+        "hrv": hrv,
+        "baseline_hrv": baselines["hrv"],
+        "baseline_resting_hr": baselines["resting_hr"],
+        "baseline_strain": baselines["strain"],
+    }
+    score_parts = []
+    reasons = []
+    red_flags = []
+    yellow_flags = []
+
+    if recovery is not None:
+        score_parts.append(recovery)
+        if recovery < 34:
+            red_flags.append("very low recovery")
+        elif recovery < 67:
+            yellow_flags.append("moderate recovery")
+        else:
+            reasons.append("recovery is strong")
+
+    if sleep_minutes is not None:
+        sleep_hours = sleep_minutes / 60
+        sleep_score = clamp_percent((sleep_minutes / 480) * 100)
+        score_parts.append(sleep_score)
+        if sleep_minutes < 330:
+            red_flags.append(f"low sleep ({sleep_hours:.1f}h)")
+        elif sleep_minutes < 420:
+            yellow_flags.append(f"short sleep ({sleep_hours:.1f}h)")
+        else:
+            reasons.append(f"sleep is {sleep_hours:.1f}h")
+
+    if strain is not None and strain >= 17:
+        yellow_flags.append("high recent strain")
+        score_parts.append(55)
+    elif strain is not None:
+        reasons.append(f"strain is {strain:g}")
+
+    if resting_hr is not None and baselines["resting_hr"]:
+        if resting_hr >= baselines["resting_hr"] + 7:
+            yellow_flags.append("resting heart rate is elevated")
+            score_parts.append(55)
+
+    if hrv is not None and baselines["hrv"]:
+        if hrv <= baselines["hrv"] * 0.85:
+            yellow_flags.append("HRV is below baseline")
+            score_parts.append(55)
+        else:
+            reasons.append("HRV is near baseline")
+
+    if red_flags:
+        status = "red"
+        readiness_score = min(round(sum(score_parts) / len(score_parts)), 33) if score_parts else 25
+        workout_adjustment = "Switch to recovery mode: mobility, stretching, walking, or light cardio. Avoid hard sets today."
+        diet_adjustment = "Keep protein high, hydrate, and avoid aggressive calorie cuts while recovery is low."
+        main_reason = "; ".join(red_flags)
+    elif yellow_flags:
+        status = "yellow"
+        readiness_score = min(round(sum(score_parts) / len(score_parts)), 66) if score_parts else 55
+        workout_adjustment = "Reduce workout volume by 15-25%, avoid max-effort sets, and stop if form drops."
+        diet_adjustment = "Stay close to planned calories, prioritize protein and fluids, and add carbs around training if needed."
+        main_reason = "; ".join(yellow_flags)
+    else:
+        status = "green"
+        readiness_score = max(round(sum(score_parts) / len(score_parts)), 67) if score_parts else 75
+        workout_adjustment = "Train normally. Keep planned intensity and focus on clean execution."
+        diet_adjustment = "Follow the planned meal targets and fuel around the workout."
+        main_reason = "; ".join(reasons) if reasons else "Available wearable signals look stable."
+
+    return {
+        "connected": True,
+        "provider": metric.provider,
+        "label": provider_label(metric.provider),
+        "date": metric.date,
+        "readiness_status": status,
+        "readiness_label": readiness_label(status),
+        "readiness_score": readiness_score,
+        "main_reason": main_reason,
+        "workout_adjustment": workout_adjustment,
+        "diet_adjustment": diet_adjustment,
+        "signals": signals,
+    }
+
+
+def upsert_readiness_score(db, profile_id, readiness):
+    if not readiness.get("connected") or not readiness.get("readiness_status"):
+        return None
+
+    score_date = readiness.get("date") or today_iso()
+    stored = db.query(models.ReadinessScore).filter(
+        models.ReadinessScore.user_id == profile_id,
+        models.ReadinessScore.date == score_date,
+    ).first()
+
+    if not stored:
+        stored = models.ReadinessScore(
+            user_id=profile_id,
+            date=score_date,
+            readiness_status=readiness["readiness_status"],
+            created_at=utcnow_iso(),
+        )
+        db.add(stored)
+
+    stored.readiness_status = readiness["readiness_status"]
+    stored.readiness_score = readiness.get("readiness_score")
+    stored.main_reason = readiness.get("main_reason")
+    stored.workout_adjustment = readiness.get("workout_adjustment")
+    stored.diet_adjustment = readiness.get("diet_adjustment")
+    db.commit()
+    return stored
+
+
+def build_readiness_summary(db, profile_id):
+    metric = latest_metric_for_user(db, profile_id)
+    readiness = calculate_readiness_from_metric(db, profile_id, metric)
+    upsert_readiness_score(db, profile_id, readiness)
+    return readiness
+
+
+def build_adaptive_workout_metadata(readiness):
+    status = readiness.get("readiness_status")
+
+    if status == "red":
+        return {
+            "applied": True,
+            "readiness_status": status,
+            "readiness_label": readiness.get("readiness_label"),
+            "readiness_score": readiness.get("readiness_score"),
+            "volume_adjustment_percent": -60,
+            "intensity_note": "Recovery mode: mobility, stretching, easy walking, or light cardio only.",
+            "reason": readiness.get("main_reason"),
+            "recovery_workout": {
+                "type": "Recovery / Mobility",
+                "duration_min": 30,
+                "exercises": [
+                    {"name": "Easy walk", "sets": 1, "reps": "10-15 min", "notes": "Keep nasal-breathing pace."},
+                    {"name": "Full-body mobility flow", "sets": 2, "reps": "6-8 min", "notes": "Move slowly and pain-free."},
+                    {"name": "Hip flexor stretch", "sets": 2, "reps": "45 sec/side", "notes": "No aggressive stretching."},
+                    {"name": "Thoracic rotations", "sets": 2, "reps": "8/side", "notes": "Smooth controlled reps."},
+                    {"name": "Box breathing", "sets": 1, "reps": "4 min", "notes": "Downshift after movement."},
+                ],
+            },
+        }
+
+    if status == "yellow":
+        return {
+            "applied": True,
+            "readiness_status": status,
+            "readiness_label": readiness.get("readiness_label"),
+            "readiness_score": readiness.get("readiness_score"),
+            "volume_adjustment_percent": -20,
+            "intensity_note": "Reduce sets or load by 15-25%, avoid max-effort sets, and keep 2-3 reps in reserve.",
+            "reason": readiness.get("main_reason"),
+        }
+
+    if status == "green":
+        return {
+            "applied": True,
+            "readiness_status": status,
+            "readiness_label": readiness.get("readiness_label"),
+            "readiness_score": readiness.get("readiness_score"),
+            "volume_adjustment_percent": 0,
+            "intensity_note": "Train normally. The planned workout is appropriate today.",
+            "reason": readiness.get("main_reason"),
+        }
+
+    return {
+        "applied": False,
+        "readiness_status": None,
+        "readiness_label": None,
+        "readiness_score": None,
+        "volume_adjustment_percent": 0,
+        "intensity_note": "Connect and sync a wearable to unlock adaptive workout guidance.",
+        "reason": readiness.get("main_reason") or "No synced wearable data yet.",
+    }
+
+
 def build_wearable_summary(db, profile_id):
     provider_summaries = []
 
@@ -447,6 +696,8 @@ def build_wearable_summary(db, profile_id):
         for summary in provider_summaries
         if summary.get("connected")
     ]
+
+    readiness = build_readiness_summary(db, profile_id)
 
     if not connected_summaries:
         return {
@@ -463,8 +714,10 @@ def build_wearable_summary(db, profile_id):
             "steps": None,
             "active_minutes": None,
             "calories_burned": None,
-            "readiness_status": None,
-            "readiness_score": None,
+            "readiness_status": readiness.get("readiness_status"),
+            "readiness_label": readiness.get("readiness_label"),
+            "readiness_score": readiness.get("readiness_score"),
+            "readiness": readiness,
             "recommendation": "Connect WHOOP or Fitbit to unlock adaptive training insights.",
         }
 
@@ -516,9 +769,13 @@ def build_wearable_summary(db, profile_id):
         "active_minutes": metrics.get("active_minutes"),
         "calories_burned": metrics.get("calories_burned"),
         "weight_kg": metrics.get("weight_kg"),
-        "readiness_status": None,
-        "readiness_score": None,
-        "recommendation": recommendation,
+        "readiness_status": readiness.get("readiness_status"),
+        "readiness_label": readiness.get("readiness_label"),
+        "readiness_score": readiness.get("readiness_score"),
+        "readiness": readiness,
+        "recommendation": f"{readiness.get('readiness_label')}: {readiness.get('workout_adjustment')}"
+        if readiness.get("readiness_label")
+        else recommendation,
     }
 
 
@@ -1001,12 +1258,15 @@ def get_workout_plan(
         db,
         location
     )
+    readiness = build_readiness_summary(db, profile_id)
+    workout_plan["adaptive_workout"] = build_adaptive_workout_metadata(readiness)
 
     return {
         "name": profile.name,
         "goal": profile.goal,
         "experience_level": profile.experience_level,
-        "workout_plan": workout_plan
+        "workout_plan": workout_plan,
+        "wearable_summary": build_wearable_summary(db, profile_id),
     }
 
 
@@ -1133,6 +1393,10 @@ def get_trainer_report(
 
     progress_analytics = generate_progress_analytics(profile, checkins)
     wearable_summary = build_wearable_summary(db, profile_id)
+    adaptive_workout = build_adaptive_workout_metadata(
+        wearable_summary.get("readiness") or {},
+    )
+    workout_plan["adaptive_workout"] = adaptive_workout
 
     latest_checkin_data = None
 
@@ -1169,6 +1433,7 @@ def get_trainer_report(
             "goal_calories": goal_calories
         },
         "workout_plan": workout_plan,
+        "adaptive_workout": adaptive_workout,
         "diet_plan": diet_plan,
         "latest_weekly_checkin": latest_checkin_data,
         "adaptive_recommendations": adaptive_recommendations,
@@ -1541,6 +1806,9 @@ def get_dashboard_summary(
     nutrition_today = nutrition_summary_for_date(db, profile_id, today, targets)
     workout_today = workout_summary_for_date(db, profile_id, today)
     wearable_summary = build_wearable_summary(db, profile_id)
+    adaptive_workout = build_adaptive_workout_metadata(
+        wearable_summary.get("readiness") or {},
+    )
 
     checkins = db.query(models.ProgressCheckIn).filter(
         models.ProgressCheckIn.profile_id == profile_id
@@ -1604,6 +1872,7 @@ def get_dashboard_summary(
         "weight_progress": weight_progress,
         "combined_progress": combined_progress,
         "wearable_summary": wearable_summary,
+        "adaptive_workout": adaptive_workout,
         "explanations": {
             "calories": "Consumed calories logged for today divided by the user's goal calories.",
             "protein": "Logged protein grams divided by the daily protein target.",

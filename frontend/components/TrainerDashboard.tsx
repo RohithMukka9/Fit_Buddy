@@ -29,6 +29,10 @@ export default function TrainerDashboard({
   const firstWorkoutDay = workoutPlan?.weekly_schedule?.[0];
   const wearableSummary =
     dashboardSummary?.wearable_summary ?? trainerReport.wearable_summary;
+  const adaptiveWorkout =
+    dashboardSummary?.adaptive_workout ??
+    trainerReport.adaptive_workout ??
+    workoutPlan?.adaptive_workout;
 
   useEffect(() => {
     if (!profileId) {
@@ -242,12 +246,15 @@ export default function TrainerDashboard({
                   Wearable intelligence
                 </p>
                 <h2 className="mt-2 text-2xl font-black text-white">
-                  {wearableSummary?.connected
-                    ? `${wearableSummary.label || "Wearable"} synced`
+                  {wearableSummary?.readiness_label
+                    ? wearableSummary.readiness_label
+                    : wearableSummary?.connected
+                      ? `${wearableSummary.label || "Wearable"} synced`
                     : "Connect your wearable"}
                 </h2>
                 <p className="mt-2 max-w-3xl text-sm leading-6 text-[#c5c9ac]">
-                  {wearableSummary?.recommendation ||
+                  {adaptiveWorkout?.intensity_note ||
+                    wearableSummary?.recommendation ||
                     "Connect WHOOP or Fitbit to bring sleep, recovery, steps, active minutes, calories, and detected workouts into Fit Buddy."}
                 </p>
               </div>
@@ -262,7 +269,17 @@ export default function TrainerDashboard({
               </Link>
             </div>
 
-            <div className="mt-5 grid gap-3 md:grid-cols-4">
+            <div className="mt-5 grid gap-3 md:grid-cols-5">
+              <WearableTile
+                label="Readiness"
+                value={
+                  wearableSummary?.readiness_score
+                    ? `${wearableSummary.readiness_score}/100`
+                    : "Not ready"
+                }
+                icon="offline_bolt"
+                color={readinessColor(wearableSummary?.readiness_status)}
+              />
               <WearableTile
                 label="Sleep"
                 value={formatSleep(wearableSummary?.sleep_minutes)}
@@ -738,6 +755,22 @@ function formatSleep(value: any) {
   const hours = Math.floor(totalMinutes / 60);
   const minutes = Math.round(totalMinutes % 60);
   return `${hours}h ${minutes}m`;
+}
+
+function readinessColor(status: any) {
+  if (status === "green") {
+    return "#4edea3";
+  }
+
+  if (status === "yellow") {
+    return "#facc15";
+  }
+
+  if (status === "red") {
+    return "#fb7185";
+  }
+
+  return "#f97316";
 }
 
 function getBmiCategory(value: any) {
