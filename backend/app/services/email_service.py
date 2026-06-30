@@ -1,6 +1,10 @@
+import html
 import os
-import smtplib
-from email.message import EmailMessage
+
+import requests
+
+
+SENDGRID_URL = "https://api.sendgrid.com/v3/mail/send"
 
 
 def get_frontend_base_url():
@@ -26,41 +30,82 @@ def frontend_url(path: str):
     return f"{get_frontend_base_url()}{normalized_path}"
 
 
-def send_auth_email(to_email: str, subject: str, body: str):
-    smtp_host = os.getenv("SMTP_HOST")
-    smtp_from = os.getenv("SMTP_FROM") or os.getenv("MAIL_FROM")
+def reset_email_html(reset_link: str):
+    safe_link = html.escape(reset_link, quote=True)
 
-    if not smtp_host or not smtp_from:
-        if os.getenv("AUTH_EMAIL_DEBUG", "false").lower() == "true":
-            print(
-                "\n--- Fit Buddy auth email debug ---"
-                f"\nTo: {to_email}"
-                f"\nSubject: {subject}"
-                f"\n\n{body}"
-                "\n--- End auth email debug ---\n"
-            )
+    return f"""
+    <div style="font-family: Arial, sans-serif; background: #0a0a0a; color: #f5f5f2; padding: 32px;">
+      <div style="max-width: 560px; margin: 0 auto; background: #121212; border: 1px solid #2a2a2a; border-radius: 18px; padding: 28px;">
+        <p style="margin: 0 0 10px; color: #f97316; font-weight: 800; letter-spacing: 2px; text-transform: uppercase;">Fit Buddy</p>
+        <h1 style="margin: 0 0 16px; font-size: 28px; line-height: 1.15;">Reset your password</h1>
+        <p style="color: #c5c9ac; line-height: 1.6;">Use the secure link below to choose a new password for your Fit Buddy account. This link expires soon.</p>
+        <p style="margin: 28px 0;">
+          <a href="{safe_link}" style="display: inline-block; background: #caf300; color: #171e00; padding: 14px 20px; border-radius: 12px; font-weight: 900; text-decoration: none;">Reset password</a>
+        </p>
+        <p style="color: #8f9378; font-size: 13px; line-height: 1.6;">If the button does not work, copy and paste this link into your browser:<br><a href="{safe_link}" style="color: #f97316;">{safe_link}</a></p>
+        <p style="color: #8f9378; font-size: 13px; line-height: 1.6;">If you did not request this, you can ignore this email.</p>
+      </div>
+    </div>
+    """
+
+
+def send_auth_email(to_email: str, subject: str, body: str):
+    api_key = os.getenv("SENDGRID_API_KEY")
+    from_email = os.getenv("SENDGRID_FROM")
+
+    print(f"SendGrid from email: {from_email or 'not configured'}")
+
+    if not api_key or not from_email:
+        print("SendGrid email send failure: missing SENDGRID_API_KEY or SENDGRID_FROM")
         return False
 
-    smtp_port = int(os.getenv("SMTP_PORT", "587"))
-    smtp_user = os.getenv("SMTP_USER")
-    smtp_password = os.getenv("SMTP_PASSWORD")
-    use_tls = os.getenv("SMTP_TLS", "true").lower() != "false"
+    reset_link = ""
+    for line in body.splitlines():
+        if line.strip().startswith("http"):
+            reset_link = line.strip()
+            break
 
-    message = EmailMessage()
-    message["From"] = smtp_from
-    message["To"] = to_email
-    message["Subject"] = subject
-    message.set_content(body)
+    text_content = body
+    html_content = reset_email_html(reset_link) if reset_link else html.escape(body)
+    payload = {
+        "personalizations": [
+            {
+                "to": [{"email": to_email}],
+            }
+        ],
+        "from": {"email": from_email},
+        "subject": "Fit Buddy Password Reset",
+        "content": [
+            {
+                "type": "text/plain",
+                "value": text_content,
+            },
+            {
+                "type": "text/html",
+                "value": html_content,
+            },
+        ],
+    }
 
     try:
-        with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
-            if use_tls:
-                server.starttls()
-            if smtp_user and smtp_password:
-                server.login(smtp_user, smtp_password)
-            server.send_message(message)
-    except (OSError, smtplib.SMTPException):
-        print("Fit Buddy auth email could not be sent. Check SMTP configuration.")
+        response = requests.post(
+            SENDGRID_URL,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+            timeout=15,
+        )
+    except requests.RequestException as exc:
+        print(f"SendGrid email send failure: {exc.__class__.__name__}")
         return False
 
-    return True
+    print(f"SendGrid status code: {response.status_code}")
+
+    if response.status_code == 202:
+        print("SendGrid email send success")
+        return True
+
+    print(f"SendGrid email send failure: {response.status_code} {response.text}")
+    return False

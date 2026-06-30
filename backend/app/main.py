@@ -1841,15 +1841,8 @@ def resend_verification(
     request_data: schemas.EmailRequest,
     db: Session = Depends(get_db),
 ):
-    user = db.query(models.UserProfile).filter(
-        models.UserProfile.email == request_data.email
-    ).first()
-
-    if user and int(user.email_verified or 0) != 1:
-        send_verification_email(db, user)
-
     return {
-        "message": "If this email needs verification, a new link has been sent."
+        "message": "Email verification is not required for Fit Buddy accounts."
     }
 
 
@@ -1858,6 +1851,7 @@ def forgot_password(
     request_data: schemas.EmailRequest,
     db: Session = Depends(get_db),
 ):
+    print("Forgot password request received")
     user = db.query(models.UserProfile).filter(
         models.UserProfile.email == request_data.email
     ).first()

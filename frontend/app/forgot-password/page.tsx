@@ -9,11 +9,18 @@ export default function ForgotPasswordPage() {
   const [email, setEmail] = useState("");
   const [message, setMessage] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const successMessage =
+    "If an account exists for this email, a reset link has been sent.";
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setMessage("");
     setIsSubmitting(true);
+
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => {
+      controller.abort();
+    }, 20000);
 
     try {
       const response = await fetch(apiUrl("/auth/forgot-password"), {
@@ -22,13 +29,20 @@ export default function ForgotPasswordPage() {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ email }),
+        signal: controller.signal,
       });
-      const data = await response.json();
-      setMessage(data.message || "If an account exists, a reset link has been sent.");
+
+      if (!response.ok) {
+        setMessage("We could not send the reset email right now. Please try again.");
+        return;
+      }
+
+      setMessage(successMessage);
     } catch (error) {
       console.error("Forgot password error:", error);
-      setMessage("Could not request a reset link. Please try again.");
+      setMessage("We could not send the reset email right now. Please try again.");
     } finally {
+      window.clearTimeout(timeoutId);
       setIsSubmitting(false);
     }
   }
