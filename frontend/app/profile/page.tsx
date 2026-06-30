@@ -553,8 +553,20 @@ export default function ProfilePage() {
 
       setIntegrationStatus((current) =>
         current
-          ? { ...current, whoop: data.status }
-          : { user_id: userData?.id ?? 0, whoop: data.status },
+          ? {
+              ...current,
+              whoop: {
+                ...data.status,
+                configured: current.whoop.configured,
+              },
+            }
+          : {
+              user_id: userData?.id ?? 0,
+              whoop: {
+                ...data.status,
+                configured: true,
+              },
+            },
       );
       setMessage(
         `WHOOP synced: ${data.daily_metrics_synced} daily records and ${data.workouts_synced} workouts.`,
