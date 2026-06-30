@@ -52,12 +52,17 @@ from app.services.auth_service import (
 )
 from app.services.email_service import frontend_url, send_auth_email
 from app.services.wearable_service import (
+    FITBIT_PROVIDER,
     WHOOP_PROVIDER,
     WearableConfigError,
     WearableProviderError,
+    exchange_fitbit_code,
     exchange_whoop_code,
-    generate_whoop_state,
+    fitbit_authorization_url,
+    fitbit_configured,
+    generate_oauth_state,
     latest_wearable_summary,
+    sync_fitbit_data,
     sync_whoop_data,
     upsert_wearable_connection,
     whoop_authorization_url,
@@ -1519,10 +1524,13 @@ def get_integrations_status(
     profile = current_profile_from_request(request, db)
     whoop = latest_wearable_summary(db, profile.id, WHOOP_PROVIDER)
     whoop["configured"] = whoop_configured()
+    fitbit = latest_wearable_summary(db, profile.id, FITBIT_PROVIDER)
+    fitbit["configured"] = fitbit_configured()
 
     return {
         "user_id": profile.id,
         "whoop": whoop,
+        "fitbit": fitbit,
     }
 
 
@@ -1540,7 +1548,7 @@ def connect_whoop(
             "whoop_not_configured",
         )
 
-    state = generate_whoop_state()
+    state = generate_oauth_state()
     create_auth_token(
         db,
         purpose="whoop_oauth_state",
@@ -1557,6 +1565,42 @@ def connect_whoop(
             WHOOP_PROVIDER,
             "error",
             "whoop_not_configured",
+        )
+
+    return RedirectResponse(url=authorization_url, status_code=302)
+
+
+@app.get("/integrations/fitbit/connect")
+def connect_fitbit(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    profile = current_profile_from_request(request, db)
+
+    if not fitbit_configured():
+        return integration_redirect(
+            FITBIT_PROVIDER,
+            "error",
+            "fitbit_not_configured",
+        )
+
+    state = generate_oauth_state()
+    create_auth_token(
+        db,
+        purpose="fitbit_oauth_state",
+        profile_id=profile.id,
+        expires_minutes=10,
+        metadata={"provider": FITBIT_PROVIDER},
+        raw_token=state,
+    )
+
+    try:
+        authorization_url = fitbit_authorization_url(state)
+    except WearableConfigError:
+        return integration_redirect(
+            FITBIT_PROVIDER,
+            "error",
+            "fitbit_not_configured",
         )
 
     return RedirectResponse(url=authorization_url, status_code=302)
@@ -1591,6 +1635,35 @@ def whoop_callback(
     return integration_redirect(WHOOP_PROVIDER, "connected")
 
 
+@app.get("/integrations/fitbit/callback")
+def fitbit_callback(
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+    db: Session = Depends(get_db),
+):
+    if error:
+        return integration_redirect(FITBIT_PROVIDER, "error", "provider_denied")
+
+    auth_state = get_valid_auth_token(db, state, "fitbit_oauth_state")
+    if not code or not auth_state or not auth_state.profile_id:
+        return integration_redirect(FITBIT_PROVIDER, "error", "invalid_state")
+
+    try:
+        token_payload = exchange_fitbit_code(code)
+        upsert_wearable_connection(
+            db,
+            auth_state.profile_id,
+            FITBIT_PROVIDER,
+            token_payload,
+        )
+        consume_auth_token(db, auth_state)
+    except (WearableConfigError, WearableProviderError):
+        return integration_redirect(FITBIT_PROVIDER, "error", "connection_failed")
+
+    return integration_redirect(FITBIT_PROVIDER, "connected")
+
+
 @app.post("/integrations/whoop/sync")
 def sync_whoop(
     request: Request,
@@ -1622,6 +1695,37 @@ def sync_whoop(
     }
 
 
+@app.post("/integrations/fitbit/sync")
+def sync_fitbit(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    profile = current_profile_from_request(request, db)
+    connection = db.query(models.WearableConnection).filter(
+        models.WearableConnection.user_id == profile.id,
+        models.WearableConnection.provider == FITBIT_PROVIDER,
+    ).first()
+
+    if not connection:
+        raise HTTPException(
+            status_code=404,
+            detail="Fitbit is not connected",
+        )
+
+    try:
+        result = sync_fitbit_data(db, connection)
+    except (WearableConfigError, WearableProviderError) as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=str(exc),
+        ) from exc
+
+    return {
+        **result,
+        "status": latest_wearable_summary(db, profile.id, FITBIT_PROVIDER),
+    }
+
+
 @app.delete("/integrations/whoop")
 def disconnect_whoop(
     request: Request,
@@ -1641,6 +1745,28 @@ def disconnect_whoop(
         "provider": WHOOP_PROVIDER,
         "connected": False,
         "message": "WHOOP disconnected",
+    }
+
+
+@app.delete("/integrations/fitbit")
+def disconnect_fitbit(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    profile = current_profile_from_request(request, db)
+    connection = db.query(models.WearableConnection).filter(
+        models.WearableConnection.user_id == profile.id,
+        models.WearableConnection.provider == FITBIT_PROVIDER,
+    ).first()
+
+    if connection:
+        db.delete(connection)
+        db.commit()
+
+    return {
+        "provider": FITBIT_PROVIDER,
+        "connected": False,
+        "message": "Fitbit disconnected",
     }
 
 

@@ -123,16 +123,21 @@ type WearableWorkout = {
   synced_at: string;
 };
 
+type WearableProviderStatus = {
+  connected: boolean;
+  configured: boolean;
+  provider: string | null;
+  last_synced_at: string | null;
+  latest_metrics: WearableMetric | null;
+  latest_workout: WearableWorkout | null;
+};
+
+type WearableProvider = "whoop" | "fitbit";
+
 type IntegrationStatus = {
   user_id: number;
-  whoop: {
-    connected: boolean;
-    configured: boolean;
-    provider: string | null;
-    last_synced_at: string | null;
-    latest_metrics: WearableMetric | null;
-    latest_workout: WearableWorkout | null;
-  };
+  whoop: WearableProviderStatus;
+  fitbit?: WearableProviderStatus;
 };
 
 export default function ProfilePage() {
@@ -200,16 +205,18 @@ export default function ProfilePage() {
     const integration = params.get("integration");
     const status = params.get("status");
 
-    if (integration !== "whoop" || !status) {
+    if ((integration !== "whoop" && integration !== "fitbit") || !status) {
       return;
     }
 
+    const providerLabel = integration === "fitbit" ? "Fitbit" : "WHOOP";
+
     if (status === "connected") {
-      setMessage("WHOOP connected successfully. You can sync your latest data now.");
-    } else if (params.get("reason") === "whoop_not_configured") {
-      setMessage("WHOOP is not configured on the backend yet.");
+      setMessage(`${providerLabel} connected successfully. You can sync your latest data now.`);
+    } else if (params.get("reason") === `${integration}_not_configured`) {
+      setMessage(`${providerLabel} is not configured on the backend yet.`);
     } else {
-      setMessage("WHOOP connection could not be completed. Please try again.");
+      setMessage(`${providerLabel} connection could not be completed. Please try again.`);
     }
 
     window.history.replaceState(null, "", window.location.pathname);
@@ -514,7 +521,7 @@ export default function ProfilePage() {
     }
   }
 
-  function handleWhoopConnect() {
+  function handleIntegrationConnect(provider: WearableProvider) {
     const token = localStorage.getItem("token");
 
     if (!token) {
@@ -523,11 +530,11 @@ export default function ProfilePage() {
     }
 
     window.location.href = apiUrl(
-      `/integrations/whoop/connect?token=${encodeURIComponent(token)}`,
+      `/integrations/${provider}/connect?token=${encodeURIComponent(token)}`,
     );
   }
 
-  async function handleWhoopSync() {
+  async function handleIntegrationSync(provider: WearableProvider) {
     const token = localStorage.getItem("token");
 
     if (!token) {
@@ -539,7 +546,7 @@ export default function ProfilePage() {
     setMessage("");
 
     try {
-      const response = await fetch(apiUrl("/integrations/whoop/sync"), {
+      const response = await fetch(apiUrl(`/integrations/${provider}/sync`), {
         method: "POST",
         headers: {
           Authorization: `Bearer ${token}`,
@@ -548,42 +555,44 @@ export default function ProfilePage() {
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.detail || "Could not sync WHOOP data.");
+        throw new Error(data.detail || `Could not sync ${providerLabel(provider)} data.`);
       }
 
       setIntegrationStatus((current) =>
         current
           ? {
               ...current,
-              whoop: {
+              [provider]: {
                 ...data.status,
-                configured: current.whoop.configured,
+                configured: current[provider]?.configured ?? true,
               },
             }
           : {
               user_id: userData?.id ?? 0,
-              whoop: {
+              whoop: emptyProviderStatus("whoop"),
+              fitbit: emptyProviderStatus("fitbit"),
+              [provider]: {
                 ...data.status,
                 configured: true,
               },
             },
       );
       setMessage(
-        `WHOOP synced: ${data.daily_metrics_synced} daily records and ${data.workouts_synced} workouts.`,
+        `${providerLabel(provider)} synced: ${data.daily_metrics_synced} daily records and ${data.workouts_synced} workouts.`,
       );
     } catch (error) {
-      console.error("Error syncing WHOOP:", error);
+      console.error(`Error syncing ${provider}:`, error);
       setMessage(
         error instanceof Error
           ? error.message
-          : "Could not sync WHOOP data.",
+          : `Could not sync ${providerLabel(provider)} data.`,
       );
     } finally {
       setIntegrationLoading(false);
     }
   }
 
-  async function handleWhoopDisconnect() {
+  async function handleIntegrationDisconnect(provider: WearableProvider) {
     const token = localStorage.getItem("token");
 
     if (!token) {
@@ -595,7 +604,7 @@ export default function ProfilePage() {
     setMessage("");
 
     try {
-      const response = await fetch(apiUrl("/integrations/whoop"), {
+      const response = await fetch(apiUrl(`/integrations/${provider}`), {
         method: "DELETE",
         headers: {
           Authorization: `Bearer ${token}`,
@@ -604,17 +613,17 @@ export default function ProfilePage() {
       const data = await response.json();
 
       if (!response.ok) {
-        throw new Error(data.detail || "Could not disconnect WHOOP.");
+        throw new Error(data.detail || `Could not disconnect ${providerLabel(provider)}.`);
       }
 
       await refreshIntegrations(token);
-      setMessage("WHOOP disconnected.");
+      setMessage(`${providerLabel(provider)} disconnected.`);
     } catch (error) {
-      console.error("Error disconnecting WHOOP:", error);
+      console.error(`Error disconnecting ${provider}:`, error);
       setMessage(
         error instanceof Error
           ? error.message
-          : "Could not disconnect WHOOP.",
+          : `Could not disconnect ${providerLabel(provider)}.`,
       );
     } finally {
       setIntegrationLoading(false);
@@ -646,6 +655,9 @@ export default function ProfilePage() {
   const whoopStatus = integrationStatus?.whoop;
   const whoopConnected = Boolean(whoopStatus?.connected);
   const whoopConfigured = whoopStatus?.configured ?? false;
+  const fitbitStatus = integrationStatus?.fitbit;
+  const fitbitConnected = Boolean(fitbitStatus?.connected);
+  const fitbitConfigured = fitbitStatus?.configured ?? false;
 
   return (
     <main className="min-h-screen bg-[#0a0a0a] text-[#e5e2e1]">
@@ -950,112 +962,31 @@ export default function ProfilePage() {
             </ProfileCard>
 
             <ProfileCard title="Wearable Integrations" className="lg:col-span-3">
-              <div className="grid gap-4 lg:grid-cols-[1fr_auto] lg:items-center">
-                <div>
-                  <div className="flex flex-wrap items-center gap-3">
-                    <span className="material-symbols-outlined text-[#f97316]">
-                      monitor_heart
-                    </span>
-                    <h4 className="text-2xl font-black text-white">WHOOP</h4>
-                    <span
-                      className={`rounded-full px-3 py-1 text-xs font-black ${
-                        whoopConnected
-                          ? "bg-[#4edea3]/15 text-[#8ff8c8]"
-                          : "bg-white/10 text-[#c5c9ac]"
-                      }`}
-                    >
-                      {whoopConnected ? "Connected" : "Not connected"}
-                    </span>
-                  </div>
-                  <p className="mt-3 max-w-3xl text-sm leading-6 text-[#c5c9ac]">
-                    Connect WHOOP to sync recovery, sleep, strain, workouts, and
-                    body measurements into Fit Buddy. Phase 1 stores the data
-                    safely; adaptive dashboard and workout changes come later.
-                  </p>
-                  {!whoopConfigured && (
-                    <p className="mt-3 rounded-lg border border-[#f97316]/30 bg-[#f97316]/10 px-4 py-3 text-sm text-[#ffcfad]">
-                      WHOOP credentials are not configured on the backend yet.
-                    </p>
-                  )}
-                </div>
+              <WearableIntegrationPanel
+                provider="whoop"
+                name="WHOOP"
+                description="Sync recovery, sleep, strain, workouts, and body measurements into Fit Buddy."
+                status={whoopStatus}
+                connected={whoopConnected}
+                configured={whoopConfigured}
+                loading={integrationLoading}
+                onConnect={() => handleIntegrationConnect("whoop")}
+                onSync={() => handleIntegrationSync("whoop")}
+                onDisconnect={() => handleIntegrationDisconnect("whoop")}
+              />
 
-                <div className="grid gap-3 sm:grid-cols-3 lg:min-w-[420px]">
-                  {!whoopConnected ? (
-                    <button
-                      type="button"
-                      onClick={handleWhoopConnect}
-                      disabled={!whoopConfigured || integrationLoading}
-                      className="rounded-xl bg-[#f97316] px-5 py-3 text-sm font-black text-white transition hover:bg-[#fb923c] disabled:cursor-not-allowed disabled:opacity-50 sm:col-span-3"
-                    >
-                      Connect WHOOP
-                    </button>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        onClick={handleWhoopSync}
-                        disabled={!whoopConfigured || integrationLoading}
-                        className="rounded-xl bg-[#f97316] px-5 py-3 text-sm font-black text-white transition hover:bg-[#fb923c] disabled:cursor-not-allowed disabled:opacity-50 sm:col-span-2"
-                      >
-                        {integrationLoading ? "Syncing..." : "Sync Now"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleWhoopDisconnect}
-                        disabled={integrationLoading}
-                        className="rounded-xl border border-red-500/60 px-5 py-3 text-sm font-black text-red-300 transition hover:bg-red-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
-                      >
-                        Disconnect
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-
-              <div className="grid gap-3 md:grid-cols-4">
-                <ScoreTile
-                  label="Last synced"
-                  value={formatDateTime(whoopStatus?.last_synced_at)}
-                />
-                <ScoreTile
-                  label="Recovery"
-                  value={formatOptional(whoopStatus?.latest_metrics?.recovery_score, "%")}
-                />
-                <ScoreTile
-                  label="Sleep"
-                  value={formatSleepMinutes(whoopStatus?.latest_metrics?.sleep_minutes)}
-                />
-                <ScoreTile
-                  label="Strain"
-                  value={formatOptional(whoopStatus?.latest_metrics?.strain)}
-                />
-              </div>
-
-              {whoopStatus?.latest_workout && (
-                <div className="rounded-xl border border-white/10 bg-[#1c1b1b] p-5">
-                  <p className="text-xs font-bold uppercase tracking-wide text-[#c5c9ac]">
-                    Latest detected workout
-                  </p>
-                  <div className="mt-3 grid gap-3 md:grid-cols-4">
-                    <PlainRow
-                      label="Type"
-                      value={whoopStatus.latest_workout.workout_type || "Workout"}
-                    />
-                    <PlainRow
-                      label="Duration"
-                      value={formatOptional(whoopStatus.latest_workout.duration_minutes, " min")}
-                    />
-                    <PlainRow
-                      label="Calories"
-                      value={formatOptional(whoopStatus.latest_workout.calories, " kcal")}
-                    />
-                    <PlainRow
-                      label="Avg HR"
-                      value={formatOptional(whoopStatus.latest_workout.avg_hr, " bpm")}
-                    />
-                  </div>
-                </div>
-              )}
+              <WearableIntegrationPanel
+                provider="fitbit"
+                name="Fitbit"
+                description="Sync sleep, steps, active minutes, calories burned, weight, heart rate, and workouts into Fit Buddy."
+                status={fitbitStatus}
+                connected={fitbitConnected}
+                configured={fitbitConfigured}
+                loading={integrationLoading}
+                onConnect={() => handleIntegrationConnect("fitbit")}
+                onSync={() => handleIntegrationSync("fitbit")}
+                onDisconnect={() => handleIntegrationDisconnect("fitbit")}
+              />
             </ProfileCard>
 
             <ProfileCard title="Whoop Export Score" className="lg:col-span-3">
@@ -1259,6 +1190,144 @@ function ProfileCard({
       </div>
       <div className="flex flex-col gap-5">{children}</div>
     </section>
+  );
+}
+
+function WearableIntegrationPanel({
+  provider,
+  name,
+  description,
+  status,
+  connected,
+  configured,
+  loading,
+  onConnect,
+  onSync,
+  onDisconnect,
+}: {
+  provider: WearableProvider;
+  name: string;
+  description: string;
+  status: WearableProviderStatus | undefined;
+  connected: boolean;
+  configured: boolean;
+  loading: boolean;
+  onConnect: () => void;
+  onSync: () => void;
+  onDisconnect: () => void;
+}) {
+  const latestMetrics = status?.latest_metrics;
+  const latestWorkout = status?.latest_workout;
+  const metrics =
+    provider === "fitbit"
+      ? [
+          ["Last synced", formatDateTime(status?.last_synced_at)],
+          ["Sleep", formatSleepMinutes(latestMetrics?.sleep_minutes)],
+          ["Steps", formatOptional(latestMetrics?.steps)],
+          ["Active", formatOptional(latestMetrics?.active_minutes, " min")],
+        ]
+      : [
+          ["Last synced", formatDateTime(status?.last_synced_at)],
+          ["Recovery", formatOptional(latestMetrics?.recovery_score, "%")],
+          ["Sleep", formatSleepMinutes(latestMetrics?.sleep_minutes)],
+          ["Strain", formatOptional(latestMetrics?.strain)],
+        ];
+
+  return (
+    <div className="rounded-xl border border-white/10 bg-[#0f0f0f] p-5">
+      <div className="grid gap-4 lg:grid-cols-[1fr_auto] lg:items-center">
+        <div>
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="material-symbols-outlined text-[#f97316]">
+              {provider === "fitbit" ? "directions_run" : "monitor_heart"}
+            </span>
+            <h4 className="text-2xl font-black text-white">{name}</h4>
+            <span
+              className={`rounded-full px-3 py-1 text-xs font-black ${
+                connected
+                  ? "bg-[#4edea3]/15 text-[#8ff8c8]"
+                  : "bg-white/10 text-[#c5c9ac]"
+              }`}
+            >
+              {connected ? "Connected" : "Not connected"}
+            </span>
+          </div>
+          <p className="mt-3 max-w-3xl text-sm leading-6 text-[#c5c9ac]">
+            {description} Synced data feeds dashboard insights, readiness scoring,
+            AI Trainer context, and future adaptive plan upgrades.
+          </p>
+          {!configured && (
+            <p className="mt-3 rounded-lg border border-[#f97316]/30 bg-[#f97316]/10 px-4 py-3 text-sm text-[#ffcfad]">
+              {name} credentials are not configured on the backend yet.
+            </p>
+          )}
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-3 lg:min-w-[420px]">
+          {!connected ? (
+            <button
+              type="button"
+              onClick={onConnect}
+              disabled={!configured || loading}
+              className="rounded-xl bg-[#f97316] px-5 py-3 text-sm font-black text-white transition hover:bg-[#fb923c] disabled:cursor-not-allowed disabled:opacity-50 sm:col-span-3"
+            >
+              Connect {name}
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={onSync}
+                disabled={!configured || loading}
+                className="rounded-xl bg-[#f97316] px-5 py-3 text-sm font-black text-white transition hover:bg-[#fb923c] disabled:cursor-not-allowed disabled:opacity-50 sm:col-span-2"
+              >
+                {loading ? "Syncing..." : "Sync Now"}
+              </button>
+              <button
+                type="button"
+                onClick={onDisconnect}
+                disabled={loading}
+                className="rounded-xl border border-red-500/60 px-5 py-3 text-sm font-black text-red-300 transition hover:bg-red-500 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                Disconnect
+              </button>
+            </>
+          )}
+        </div>
+      </div>
+
+      <div className="mt-5 grid gap-3 md:grid-cols-4">
+        {metrics.map(([label, value]) => (
+          <ScoreTile key={label} label={label} value={value} />
+        ))}
+      </div>
+
+      {latestWorkout && (
+        <div className="mt-5 rounded-xl border border-white/10 bg-[#1c1b1b] p-5">
+          <p className="text-xs font-bold uppercase tracking-wide text-[#c5c9ac]">
+            Latest detected workout
+          </p>
+          <div className="mt-3 grid gap-3 md:grid-cols-4">
+            <PlainRow
+              label="Type"
+              value={latestWorkout.workout_type || "Workout"}
+            />
+            <PlainRow
+              label="Duration"
+              value={formatOptional(latestWorkout.duration_minutes, " min")}
+            />
+            <PlainRow
+              label="Calories"
+              value={formatOptional(latestWorkout.calories, " kcal")}
+            />
+            <PlainRow
+              label="Avg HR"
+              value={formatOptional(latestWorkout.avg_hr, " bpm")}
+            />
+          </div>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -1471,6 +1540,21 @@ function formatDateTime(value: string | null | undefined) {
     hour: "numeric",
     minute: "2-digit",
   });
+}
+
+function providerLabel(provider: WearableProvider) {
+  return provider === "fitbit" ? "Fitbit" : "WHOOP";
+}
+
+function emptyProviderStatus(provider: WearableProvider): WearableProviderStatus {
+  return {
+    connected: false,
+    configured: false,
+    provider,
+    last_synced_at: null,
+    latest_metrics: null,
+    latest_workout: null,
+  };
 }
 
 function targetWeight(profile: ProfileData) {

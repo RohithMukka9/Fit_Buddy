@@ -24,6 +24,17 @@ WHOOP_SCOPES = [
     "read:sleep",
     "read:body_measurement",
 ]
+FITBIT_PROVIDER = "fitbit"
+FITBIT_AUTH_URL = "https://www.fitbit.com/oauth2/authorize"
+FITBIT_TOKEN_URL = "https://api.fitbit.com/oauth2/token"
+FITBIT_API_BASE_URL = "https://api.fitbit.com"
+FITBIT_SCOPES = [
+    "activity",
+    "heartrate",
+    "profile",
+    "sleep",
+    "weight",
+]
 
 
 class WearableConfigError(RuntimeError):
@@ -121,6 +132,26 @@ def whoop_configured():
     )
 
 
+def fitbit_env(name):
+    value = os.getenv(name)
+    if not value:
+        raise WearableConfigError(f"{name} is not configured")
+
+    return value
+
+
+def fitbit_configured():
+    return all(
+        os.getenv(name)
+        for name in [
+            "FITBIT_CLIENT_ID",
+            "FITBIT_CLIENT_SECRET",
+            "FITBIT_REDIRECT_URI",
+            "TOKEN_ENCRYPTION_KEY",
+        ]
+    )
+
+
 def token_cipher():
     key = os.getenv("TOKEN_ENCRYPTION_KEY")
     if not key:
@@ -154,6 +185,10 @@ def generate_whoop_state():
     return "".join(secrets.choice(alphabet) for _ in range(8))
 
 
+def generate_oauth_state():
+    return generate_whoop_state()
+
+
 def whoop_authorization_url(state):
     params = {
         "client_id": whoop_env("WHOOP_CLIENT_ID"),
@@ -163,6 +198,17 @@ def whoop_authorization_url(state):
         "state": state,
     }
     return f"{WHOOP_AUTH_URL}?{urlencode(params)}"
+
+
+def fitbit_authorization_url(state):
+    params = {
+        "client_id": fitbit_env("FITBIT_CLIENT_ID"),
+        "redirect_uri": fitbit_env("FITBIT_REDIRECT_URI"),
+        "response_type": "code",
+        "scope": " ".join(FITBIT_SCOPES),
+        "state": state,
+    }
+    return f"{FITBIT_AUTH_URL}?{urlencode(params)}"
 
 
 def request_whoop_token(payload):
@@ -191,6 +237,29 @@ def exchange_whoop_code(code):
     return request_whoop_token({
         "grant_type": "authorization_code",
         "code": code,
+    })
+
+
+def request_fitbit_token(payload):
+    response = requests.post(
+        FITBIT_TOKEN_URL,
+        data={key: value for key, value in payload.items() if value},
+        auth=(fitbit_env("FITBIT_CLIENT_ID"), fitbit_env("FITBIT_CLIENT_SECRET")),
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        timeout=20,
+    )
+
+    if not response.ok:
+        raise WearableProviderError("Fitbit token request failed")
+
+    return response.json()
+
+
+def exchange_fitbit_code(code):
+    return request_fitbit_token({
+        "grant_type": "authorization_code",
+        "code": code,
+        "redirect_uri": fitbit_env("FITBIT_REDIRECT_URI"),
     })
 
 
@@ -248,11 +317,31 @@ def refresh_whoop_connection(db, connection):
     )
 
 
+def refresh_fitbit_connection(db, connection):
+    refresh_token = decrypt_token(connection.refresh_token_encrypted)
+    if not refresh_token:
+        raise WearableProviderError("Fitbit refresh token is missing")
+
+    token_payload = request_fitbit_token({
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+    })
+    return upsert_wearable_connection(
+        db,
+        connection.user_id,
+        FITBIT_PROVIDER,
+        token_payload,
+    )
+
+
 def access_token_for_connection(db, connection):
     expires_at = parse_iso_datetime(connection.expires_at)
 
     if expires_at and expires_at <= now_utc() + timedelta(seconds=60):
-        connection = refresh_whoop_connection(db, connection)
+        if connection.provider == FITBIT_PROVIDER:
+            connection = refresh_fitbit_connection(db, connection)
+        else:
+            connection = refresh_whoop_connection(db, connection)
 
     return decrypt_token(connection.access_token_encrypted), connection
 
@@ -305,6 +394,32 @@ def whoop_collection(db, connection, path, params=None):
 
         if not next_token:
             return records, connection
+
+
+def fitbit_get(db, connection, path, params=None):
+    access_token, connection = access_token_for_connection(db, connection)
+
+    response = requests.get(
+        f"{FITBIT_API_BASE_URL}{path}",
+        headers={"Authorization": f"Bearer {access_token}"},
+        params=params or {},
+        timeout=25,
+    )
+
+    if response.status_code == 401:
+        connection = refresh_fitbit_connection(db, connection)
+        access_token = decrypt_token(connection.access_token_encrypted)
+        response = requests.get(
+            f"{FITBIT_API_BASE_URL}{path}",
+            headers={"Authorization": f"Bearer {access_token}"},
+            params=params or {},
+            timeout=25,
+        )
+
+    if not response.ok:
+        raise WearableProviderError(f"Fitbit request failed for {path}")
+
+    return response.json(), connection
 
 
 def score_value(record, *path):
@@ -410,6 +525,44 @@ def upsert_workout(db, user_id, provider, workout):
     stored.avg_hr = safe_number(score.get("average_heart_rate"))
     stored.max_hr = safe_number(score.get("max_heart_rate"))
     stored.strain = safe_number(score.get("strain"))
+    stored.source_payload = json.dumps(workout)
+    stored.synced_at = utcnow_iso()
+    return stored
+
+
+def upsert_fitbit_workout(db, user_id, workout):
+    provider_workout_id = str(workout.get("logId") or workout.get("activityLogId") or "")
+    if not provider_workout_id:
+        return None
+
+    stored = db.query(models.WearableWorkout).filter(
+        models.WearableWorkout.user_id == user_id,
+        models.WearableWorkout.provider == FITBIT_PROVIDER,
+        models.WearableWorkout.provider_workout_id == provider_workout_id,
+    ).first()
+
+    if not stored:
+        stored = models.WearableWorkout(
+            user_id=user_id,
+            provider=FITBIT_PROVIDER,
+            provider_workout_id=provider_workout_id,
+            synced_at=utcnow_iso(),
+        )
+        db.add(stored)
+
+    start_time = workout.get("startTime")
+    date_key = workout.get("startDate")
+    started_at = f"{date_key}T{start_time}" if date_key and start_time else date_key
+    duration_ms = safe_number(workout.get("duration"))
+
+    stored.workout_type = str(workout.get("activityName") or "Workout")
+    stored.started_at = iso_or_none(started_at)
+    stored.ended_at = None
+    stored.duration_minutes = round(duration_ms / 60000, 1) if duration_ms else None
+    stored.calories = safe_number(workout.get("calories"))
+    stored.avg_hr = safe_number(workout.get("averageHeartRate"))
+    stored.max_hr = None
+    stored.strain = None
     stored.source_payload = json.dumps(workout)
     stored.synced_at = utcnow_iso()
     return stored
@@ -596,6 +749,126 @@ def sync_whoop_data(db, connection):
 
     return {
         "provider": WHOOP_PROVIDER,
+        "daily_metrics_synced": daily_written,
+        "workouts_synced": workout_written,
+        "last_synced_at": connection.last_synced_at,
+    }
+
+
+def fitbit_sleep_score(sleep_payload):
+    summary = sleep_payload.get("summary") or {}
+    efficiency = safe_number(summary.get("efficiency"))
+    if efficiency is not None:
+        return efficiency
+
+    sleep_records = sleep_payload.get("sleep") or []
+    scores = [
+        safe_number(record.get("efficiency"))
+        for record in sleep_records
+        if safe_number(record.get("efficiency")) is not None
+    ]
+    if not scores:
+        return None
+
+    return round(sum(scores) / len(scores), 1)
+
+
+def fitbit_resting_hr(heart_payload):
+    datasets = heart_payload.get("activities-heart") or []
+    for item in datasets:
+        value = item.get("value") or {}
+        resting = safe_number(value.get("restingHeartRate"))
+        if resting is not None:
+            return resting
+
+    return None
+
+
+def sync_fitbit_data(db, connection):
+    end = now_utc().date()
+    start = end - timedelta(days=13)
+    daily_written = 0
+
+    for day_offset in range(14):
+        date_key = (start + timedelta(days=day_offset)).isoformat()
+        values = {"source_payload": {}}
+
+        activities, connection = fitbit_get(
+            db,
+            connection,
+            f"/1/user/-/activities/date/{date_key}.json",
+        )
+        summary = activities.get("summary") or {}
+        values.update({
+            "steps": int(safe_number(summary.get("steps")) or 0),
+            "calories_burned": safe_number(summary.get("caloriesOut")),
+            "active_minutes": safe_number(summary.get("fairlyActiveMinutes") or 0)
+            + safe_number(summary.get("veryActiveMinutes") or 0),
+        })
+        values["source_payload"]["activities"] = activities
+
+        try:
+            sleep, connection = fitbit_get(
+                db,
+                connection,
+                f"/1.2/user/-/sleep/date/{date_key}.json",
+            )
+            sleep_summary = sleep.get("summary") or {}
+            values["sleep_minutes"] = safe_number(sleep_summary.get("totalMinutesAsleep"))
+            values["sleep_score"] = fitbit_sleep_score(sleep)
+            values["source_payload"]["sleep"] = sleep
+        except WearableProviderError:
+            pass
+
+        try:
+            heart, connection = fitbit_get(
+                db,
+                connection,
+                f"/1/user/-/activities/heart/date/{date_key}/1d.json",
+            )
+            values["resting_hr"] = fitbit_resting_hr(heart)
+            values["source_payload"]["heart"] = heart
+        except WearableProviderError:
+            pass
+
+        try:
+            weight, connection = fitbit_get(
+                db,
+                connection,
+                f"/1/user/-/body/log/weight/date/{date_key}.json",
+            )
+            weight_logs = weight.get("weight") or []
+            if weight_logs:
+                values["weight_kg"] = safe_number(weight_logs[-1].get("weight"))
+                values["source_payload"]["weight"] = weight
+        except WearableProviderError:
+            pass
+
+        upsert_daily_metric(db, connection.user_id, FITBIT_PROVIDER, date_key, values)
+        daily_written += 1
+
+    workouts_payload, connection = fitbit_get(
+        db,
+        connection,
+        "/1/user/-/activities/list.json",
+        {
+            "afterDate": start.isoformat(),
+            "sort": "desc",
+            "offset": 0,
+            "limit": 20,
+        },
+    )
+    workouts = workouts_payload.get("activities") or []
+    workout_written = 0
+    for workout in workouts:
+        if upsert_fitbit_workout(db, connection.user_id, workout):
+            workout_written += 1
+
+    connection.last_synced_at = utcnow_iso()
+    db.commit()
+
+    return {
+        "provider": FITBIT_PROVIDER,
         "daily_metrics_synced": daily_written,
         "workouts_synced": workout_written,
         "last_synced_at": connection.last_synced_at,
