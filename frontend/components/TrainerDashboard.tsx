@@ -37,6 +37,12 @@ export default function TrainerDashboard({
     dashboardSummary?.adaptive_diet ??
     trainerReport.adaptive_diet ??
     trainerReport.diet_plan?.adaptive_diet;
+  const dashboardMode =
+    dashboardSummary?.dashboard_mode ?? trainerReport.dashboard_mode;
+  const habitInsights =
+    dashboardSummary?.habit_insights ?? trainerReport.habit_insights ?? [];
+  const smartNotifications =
+    dashboardSummary?.smart_notifications ?? trainerReport.smart_notifications ?? [];
 
   useEffect(() => {
     if (!profileId) {
@@ -84,6 +90,8 @@ export default function TrainerDashboard({
     workoutPercent: dashboardSummary?.today_summary?.workout?.percent ?? 0,
     workoutCompleted,
     workoutTarget,
+    smartNotifications,
+    readinessStatus: wearableSummary?.readiness_status,
   });
 
   const weightValues =
@@ -173,8 +181,8 @@ export default function TrainerDashboard({
                 <div className="border-b border-white/10 px-5 py-4">
                   <h2 className="font-black text-white">Notifications</h2>
                   <p className="mt-1 text-xs text-[#c5c9ac]">
-                    Signals from today&apos;s workout, nutrition, water, and
-                    streak.
+                    Signals from today&apos;s workout, nutrition, recovery, wearable
+                    data, and streak.
                   </p>
                 </div>
                 <div className="max-h-96 overflow-y-auto p-3">
@@ -212,6 +220,38 @@ export default function TrainerDashboard({
         </header>
 
         <div className="grid grid-cols-12 gap-4 px-4 sm:px-6 lg:gap-5 lg:px-8">
+          <section className="col-span-12 rounded-2xl border border-[#f97316]/25 bg-[#f97316]/10 p-5 shadow-2xl backdrop-blur-xl">
+            <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+              <div>
+                <p className="text-xs font-black uppercase tracking-[0.35em] text-[#ffad6f]">
+                  Personalized dashboard mode
+                </p>
+                <h2 className="mt-2 text-2xl font-black text-white">
+                  {dashboardMode?.mode || "General Fitness"}
+                  <span className="ml-3 text-base font-bold text-[#c5c9ac]">
+                    {dashboardMode?.headline || "Readiness, activity, consistency"}
+                  </span>
+                </h2>
+                <p className="mt-2 max-w-4xl text-sm leading-6 text-[#c5c9ac]">
+                  {dashboardMode?.reason ||
+                    "Fit Buddy prioritizes the cards and insights that matter most for your current goal and recovery state."}
+                </p>
+              </div>
+              <div className="flex max-w-2xl flex-wrap gap-2">
+                {(dashboardMode?.priority_cards || ["Readiness", "Steps", "Sleep"]).map(
+                  (item: string) => (
+                    <span
+                      key={item}
+                      className="rounded-full border border-white/10 bg-black/25 px-3 py-2 text-xs font-black text-[#e5e2e1]"
+                    >
+                      {item}
+                    </span>
+                  ),
+                )}
+              </div>
+            </div>
+          </section>
+
           <MetricCard
             icon="scale"
             title="BMI"
@@ -322,6 +362,32 @@ export default function TrainerDashboard({
                 color="#caf300"
               />
             </div>
+
+            {habitInsights.length > 0 && (
+              <div className="mt-5 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
+                {habitInsights.slice(0, 3).map((insight: any) => (
+                  <Link
+                    key={`${insight.title}-${insight.href}`}
+                    href={insight.href || "/dashboard"}
+                    className="rounded-xl border border-white/10 bg-black/20 p-4 transition hover:border-[#f97316]/40 hover:bg-[#f97316]/5"
+                  >
+                    <div className="flex items-start gap-3">
+                      <span className="material-symbols-rounded text-2xl text-[#f97316]">
+                        {insight.icon || "tips_and_updates"}
+                      </span>
+                      <span>
+                        <span className="block font-black text-white">
+                          {insight.title}
+                        </span>
+                        <span className="mt-1 block text-sm leading-5 text-[#c5c9ac]">
+                          {insight.body}
+                        </span>
+                      </span>
+                    </div>
+                  </Link>
+                ))}
+              </div>
+            )}
           </section>
 
           <section className="col-span-12 rounded-2xl border border-white/10 bg-[#121212]/70 p-5 shadow-2xl backdrop-blur-xl lg:col-span-8 lg:p-6">
@@ -946,6 +1012,8 @@ function buildDashboardNotifications({
   workoutPercent,
   workoutCompleted,
   workoutTarget,
+  smartNotifications,
+  readinessStatus,
 }: {
   streak: number;
   caloriesPercent: number;
@@ -954,6 +1022,14 @@ function buildDashboardNotifications({
   workoutPercent: number;
   workoutCompleted: number;
   workoutTarget: number;
+  smartNotifications?: Array<{
+    icon?: string;
+    title: string;
+    body: string;
+    href?: string;
+    priority?: string;
+  }>;
+  readinessStatus?: string;
 }) {
   const items: Array<{
     icon: string;
@@ -961,6 +1037,31 @@ function buildDashboardNotifications({
     body: string;
     href: string;
   }> = [];
+
+  for (const item of smartNotifications || []) {
+    items.push({
+      icon: item.icon || "tips_and_updates",
+      title: item.title,
+      body: item.body,
+      href: item.href || "/dashboard",
+    });
+  }
+
+  if (readinessStatus === "red") {
+    items.push({
+      icon: "self_improvement",
+      title: "Recovery day",
+      body: "Your readiness is red. Use the recovery workout and avoid hard sets today.",
+      href: "/workouts",
+    });
+  } else if (readinessStatus === "yellow") {
+    items.push({
+      icon: "offline_bolt",
+      title: "Reduce intensity",
+      body: "Your readiness is yellow. Reduce sets or load and avoid max-effort work.",
+      href: "/workouts",
+    });
+  }
 
   if (workoutTarget > 0 && workoutPercent < 100) {
     items.push({

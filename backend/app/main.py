@@ -909,6 +909,153 @@ def build_adaptive_diet_metadata(profile, targets, wearable_summary):
     }
 
 
+def build_dashboard_mode(profile, wearable_summary, adaptive_workout, adaptive_diet):
+    goal = str(profile.goal or "").lower()
+    readiness_status = wearable_summary.get("readiness_status")
+    readiness_label = wearable_summary.get("readiness_label")
+
+    if readiness_status in ["yellow", "red"]:
+        mode = "Recovery Priority"
+        headline = f"{readiness_label or 'Recovery'} focus"
+        reason = wearable_summary.get("recommendation") or adaptive_workout.get("reason")
+        priority_cards = ["Readiness", "Sleep", "HRV / Resting HR", "Workout Adjustment", "Hydration"]
+    elif "lose" in goal or "weight loss" in goal:
+        mode = "Lose Weight"
+        headline = "Calories, steps, consistency"
+        reason = "Your dashboard prioritizes calorie targets, activity, weight trend, sleep, and adherence."
+        priority_cards = ["Calories", "Steps", "Workout Consistency", "Weight Trend", "Sleep"]
+    elif "bodybuilding" in goal or "muscle" in goal:
+        mode = "Build Muscle"
+        headline = "Protein, training, recovery"
+        reason = "Your dashboard prioritizes protein, training volume, recovery, sleep, and body-weight trend."
+        priority_cards = ["Protein", "Training Volume", "Recovery", "Sleep", "Body Weight"]
+    elif "endurance" in goal:
+        mode = "Endurance"
+        headline = "Activity, recovery, stamina"
+        reason = "Your dashboard prioritizes active minutes, steps, sleep, recovery, and workout consistency."
+        priority_cards = ["Active Minutes", "Steps", "Sleep", "Recovery", "Workout Consistency"]
+    else:
+        mode = "General Fitness"
+        headline = "Readiness, activity, consistency"
+        reason = "Your dashboard prioritizes readiness, steps, active minutes, sleep, and streak."
+        priority_cards = ["Readiness", "Steps", "Active Minutes", "Sleep", "Streak"]
+
+    return {
+        "mode": mode,
+        "headline": headline,
+        "reason": reason,
+        "priority_cards": priority_cards,
+        "readiness_status": readiness_status,
+        "adaptive_workout_note": adaptive_workout.get("intensity_note"),
+        "adaptive_diet_note": adaptive_diet.get("reason"),
+    }
+
+
+def build_habit_insights(profile, wearable_summary, adaptive_workout, adaptive_diet):
+    insights = []
+    sleep_minutes = safe_float(wearable_summary.get("sleep_minutes"))
+    steps = safe_float(wearable_summary.get("steps"))
+    active_minutes = safe_float(wearable_summary.get("active_minutes"))
+    recovery = safe_float(wearable_summary.get("recovery_score"))
+    readiness_status = wearable_summary.get("readiness_status")
+
+    if not wearable_summary.get("connected"):
+        insights.append({
+            "title": "Connect a wearable",
+            "body": "Sync WHOOP or Fitbit to unlock adaptive readiness, calorie, workout, and recovery insights.",
+            "priority": "medium",
+            "href": "/profile",
+            "icon": "monitor_heart",
+        })
+        return insights
+
+    if sleep_minutes is not None and sleep_minutes < 420:
+        insights.append({
+            "title": "Protect sleep tonight",
+            "body": f"Latest sleep was {round(sleep_minutes / 60, 1)}h. Keep training controlled and prioritize an earlier wind-down.",
+            "priority": "high" if sleep_minutes < 330 else "medium",
+            "href": "/checkin",
+            "icon": "bedtime",
+        })
+
+    if readiness_status == "red":
+        insights.append({
+            "title": "Recovery mode recommended",
+            "body": adaptive_workout.get("intensity_note") or "Switch to mobility, stretching, walking, or light cardio today.",
+            "priority": "high",
+            "href": "/workouts",
+            "icon": "self_improvement",
+        })
+    elif readiness_status == "yellow":
+        insights.append({
+            "title": "Reduce training volume",
+            "body": adaptive_workout.get("intensity_note") or "Reduce sets or load and avoid max-effort work today.",
+            "priority": "medium",
+            "href": "/workouts",
+            "icon": "fitness_center",
+        })
+
+    if steps is not None and steps < 6000:
+        insights.append({
+            "title": "Add an easy walk",
+            "body": "Steps are low today. Add 10-20 minutes of walking before reducing calories further.",
+            "priority": "medium",
+            "href": "/dashboard",
+            "icon": "directions_walk",
+        })
+
+    if active_minutes is not None and active_minutes >= 45:
+        insights.append({
+            "title": "Fuel the activity",
+            "body": adaptive_diet.get("reason") or "Activity is high today. Keep protein steady and use carbs around training.",
+            "priority": "low",
+            "href": "/diet",
+            "icon": "restaurant",
+        })
+
+    if recovery is not None and recovery >= 67 and readiness_status == "green":
+        insights.append({
+            "title": "Green light to train",
+            "body": "Recovery looks good. Execute the planned session and keep meals close to target.",
+            "priority": "low",
+            "href": "/workouts",
+            "icon": "offline_bolt",
+        })
+
+    return insights[:5]
+
+
+def build_smart_notifications(habit_insights, wearable_workout_detection):
+    notifications = []
+
+    for insight in habit_insights:
+        if insight.get("priority") in ["high", "medium"]:
+            notifications.append(insight)
+
+    auto_count = wearable_workout_detection.get("auto_completed_count", 0)
+    pending_count = wearable_workout_detection.get("pending_count", 0)
+
+    if auto_count:
+        notifications.insert(0, {
+            "title": "Workout auto-completed",
+            "body": f"{auto_count} wearable workout matched your Fit Buddy plan.",
+            "priority": "medium",
+            "href": "/workouts",
+            "icon": "sensors",
+        })
+
+    if pending_count:
+        notifications.append({
+            "title": "Detected workout needs review",
+            "body": f"{pending_count} wearable workout needs confirmation before it affects progress.",
+            "priority": "medium",
+            "href": "/workouts",
+            "icon": "fact_check",
+        })
+
+    return notifications[:6]
+
+
 def build_wearable_summary(db, profile_id):
     provider_summaries = []
 
@@ -1636,6 +1783,22 @@ def get_trainer_report(
     targets = build_targets(profile, db)["nutrition_targets"]
     adaptive_diet = build_adaptive_diet_metadata(profile, targets, wearable_summary)
     diet_plan["adaptive_diet"] = adaptive_diet
+    dashboard_mode = build_dashboard_mode(
+        profile,
+        wearable_summary,
+        adaptive_workout,
+        adaptive_diet,
+    )
+    habit_insights = build_habit_insights(
+        profile,
+        wearable_summary,
+        adaptive_workout,
+        adaptive_diet,
+    )
+    smart_notifications = build_smart_notifications(
+        habit_insights,
+        wearable_workout_detection,
+    )
 
     latest_checkin_data = None
 
@@ -1676,6 +1839,9 @@ def get_trainer_report(
         "wearable_workout_detection": wearable_workout_detection,
         "diet_plan": diet_plan,
         "adaptive_diet": adaptive_diet,
+        "dashboard_mode": dashboard_mode,
+        "habit_insights": habit_insights,
+        "smart_notifications": smart_notifications,
         "latest_weekly_checkin": latest_checkin_data,
         "adaptive_recommendations": adaptive_recommendations,
         "progress_analytics": progress_analytics,
@@ -2059,6 +2225,22 @@ def get_dashboard_summary(
         wearable_summary.get("readiness") or {},
     )
     adaptive_diet = build_adaptive_diet_metadata(profile, targets, wearable_summary)
+    dashboard_mode = build_dashboard_mode(
+        profile,
+        wearable_summary,
+        adaptive_workout,
+        adaptive_diet,
+    )
+    habit_insights = build_habit_insights(
+        profile,
+        wearable_summary,
+        adaptive_workout,
+        adaptive_diet,
+    )
+    smart_notifications = build_smart_notifications(
+        habit_insights,
+        wearable_workout_detection,
+    )
 
     checkins = db.query(models.ProgressCheckIn).filter(
         models.ProgressCheckIn.profile_id == profile_id
@@ -2125,6 +2307,9 @@ def get_dashboard_summary(
         "adaptive_workout": adaptive_workout,
         "wearable_workout_detection": wearable_workout_detection,
         "adaptive_diet": adaptive_diet,
+        "dashboard_mode": dashboard_mode,
+        "habit_insights": habit_insights,
+        "smart_notifications": smart_notifications,
         "explanations": {
             "calories": "Consumed calories logged for today divided by the user's goal calories.",
             "protein": "Logged protein grams divided by the daily protein target.",

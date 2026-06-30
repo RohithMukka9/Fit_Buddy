@@ -355,6 +355,38 @@ def _summarize_readiness(profile, db):
     ])
 
 
+def _summarize_wearable_habits(profile, db):
+    metric = db.query(models.WearableDailyMetric).filter(
+        models.WearableDailyMetric.user_id == profile.id,
+    ).order_by(
+        models.WearableDailyMetric.date.desc(),
+        models.WearableDailyMetric.id.desc(),
+    ).first()
+
+    if not metric:
+        return "Wearable Habit Signals: No synced wearable metrics yet."
+
+    lines = [
+        "Wearable Habit Signals:",
+        f"- Provider/date: {metric.provider} / {metric.date}",
+        f"- Sleep minutes: {metric.sleep_minutes}",
+        f"- Steps: {metric.steps}",
+        f"- Active minutes: {metric.active_minutes}",
+        f"- Calories burned: {metric.calories_burned}",
+        f"- Resting HR: {metric.resting_hr}",
+        f"- HRV: {metric.hrv}",
+    ]
+
+    if metric.sleep_minutes is not None and metric.sleep_minutes < 420:
+        lines.append("- Coaching priority: protect sleep and reduce training aggression.")
+    if metric.steps is not None and metric.steps < 6000:
+        lines.append("- Coaching priority: suggest easy walking before cutting calories further.")
+    if metric.active_minutes is not None and metric.active_minutes >= 45:
+        lines.append("- Coaching priority: support activity with hydration, protein, and carbs around training.")
+
+    return "\n".join(lines)
+
+
 def _workout_summary_for_date(profile, db, workout_date):
     sessions = db.query(models.WorkoutSession).filter(
         models.WorkoutSession.profile_id == profile.id,
@@ -478,6 +510,8 @@ Fitness Metrics:
 {_summarize_workout_sessions(profile, db)}
 
 {_summarize_readiness(profile, db)}
+
+{_summarize_wearable_habits(profile, db)}
 
 {nutrition_context}
 
