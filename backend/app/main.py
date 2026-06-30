@@ -1056,6 +1056,34 @@ def build_smart_notifications(habit_insights, wearable_workout_detection):
     return notifications[:6]
 
 
+def wearable_history(db, profile_id, days=30):
+    start_date = (datetime.utcnow().date() - timedelta(days=max(days, 1) - 1)).isoformat()
+    metrics = db.query(models.WearableDailyMetric).filter(
+        models.WearableDailyMetric.user_id == profile_id,
+        models.WearableDailyMetric.date >= start_date,
+    ).order_by(
+        models.WearableDailyMetric.date.asc(),
+        models.WearableDailyMetric.provider.asc(),
+    ).all()
+
+    workouts = db.query(models.WearableWorkout).filter(
+        models.WearableWorkout.user_id == profile_id,
+    ).order_by(
+        models.WearableWorkout.started_at.desc(),
+        models.WearableWorkout.id.desc(),
+    ).limit(30).all()
+
+    return {
+        "period_days": days,
+        "daily_metrics": [serialize_daily_metric(metric) | {
+            "provider": metric.provider,
+        } for metric in metrics],
+        "workouts": [serialize_workout(workout) | {
+            "provider": workout.provider,
+        } for workout in workouts],
+    }
+
+
 def build_wearable_summary(db, profile_id):
     provider_summaries = []
 
@@ -1092,6 +1120,7 @@ def build_wearable_summary(db, profile_id):
             "readiness_label": readiness.get("readiness_label"),
             "readiness_score": readiness.get("readiness_score"),
             "readiness": readiness,
+            "history": wearable_history(db, profile_id, 30),
             "recommendation": "Connect WHOOP or Fitbit to unlock adaptive training insights.",
         }
 
@@ -1147,6 +1176,7 @@ def build_wearable_summary(db, profile_id):
         "readiness_label": readiness.get("readiness_label"),
         "readiness_score": readiness.get("readiness_score"),
         "readiness": readiness,
+        "history": wearable_history(db, profile_id, 30),
         "recommendation": f"{readiness.get('readiness_label')}: {readiness.get('workout_adjustment')}"
         if readiness.get("readiness_label")
         else recommendation,
@@ -1176,6 +1206,177 @@ def workout_summary_for_date(db, profile_id, log_date):
         "planned_exercises": planned,
         "completed_exercises": completed,
         "percent": clamp_percent((completed / max(planned, 1)) * 100) if planned else 0,
+    }
+
+
+def serialize_profile(profile):
+    return {
+        "id": profile.id,
+        "name": profile.name,
+        "email": profile.email,
+        "age": profile.age,
+        "gender": profile.gender,
+        "height_cm": profile.height_cm,
+        "weight_kg": profile.weight_kg,
+        "goal": profile.goal,
+        "activity_level": profile.activity_level,
+        "diet_preference": profile.diet_preference,
+        "injuries": profile.injuries,
+        "experience_level": profile.experience_level,
+        "workout_days": profile.workout_days,
+        "auth_provider": profile.auth_provider,
+        "email_verified": profile.email_verified,
+    }
+
+
+def serialize_exercise_log(log):
+    return {
+        "id": log.id,
+        "exercise_name": log.exercise_name,
+        "sets": log.sets,
+        "reps": log.reps,
+        "actual_sets": log.actual_sets,
+        "actual_reps": log.actual_reps,
+        "completed": log.completed,
+        "notes": log.notes,
+    }
+
+
+def serialize_workout_session(session, exercises=None):
+    return {
+        "id": session.id,
+        "workout_day": session.workout_day,
+        "workout_type": session.workout_type,
+        "location": session.location,
+        "status": session.status,
+        "workout_date": session.workout_date,
+        "started_at": session.started_at,
+        "completed_at": session.completed_at,
+        "exercises": [serialize_exercise_log(log) for log in exercises or []],
+    }
+
+
+def serialize_nutrition_log(log):
+    return {
+        "id": log.id,
+        "log_date": log.log_date,
+        "meal_type": log.meal_type,
+        "meal_name": log.meal_name,
+        "planned_text": log.planned_text,
+        "status": log.status,
+        "calories": log.calories,
+        "protein_g": log.protein_g,
+        "carbs_g": log.carbs_g,
+        "fats_g": log.fats_g,
+        "water_liters": log.water_liters,
+        "created_at": log.created_at,
+    }
+
+
+def serialize_progress_checkin(checkin):
+    return {
+        "id": checkin.id,
+        "checkin_date": checkin.checkin_date,
+        "current_weight": checkin.current_weight,
+        "sleep_hours": checkin.sleep_hours,
+        "energy_level": checkin.energy_level,
+        "workout_adherence": checkin.workout_adherence,
+        "diet_adherence": checkin.diet_adherence,
+        "notes": checkin.notes,
+    }
+
+
+def serialize_readiness_score(score):
+    return {
+        "id": score.id,
+        "date": score.date,
+        "readiness_status": score.readiness_status,
+        "readiness_score": score.readiness_score,
+        "main_reason": score.main_reason,
+        "workout_adjustment": score.workout_adjustment,
+        "diet_adjustment": score.diet_adjustment,
+        "created_at": score.created_at,
+    }
+
+
+def build_user_data_export(db, profile):
+    sessions = db.query(models.WorkoutSession).filter(
+        models.WorkoutSession.profile_id == profile.id,
+    ).order_by(
+        models.WorkoutSession.workout_date.desc(),
+        models.WorkoutSession.id.desc(),
+    ).all()
+    exercise_logs = db.query(models.ExerciseLog).join(
+        models.WorkoutSession,
+        models.ExerciseLog.session_id == models.WorkoutSession.id,
+    ).filter(
+        models.WorkoutSession.profile_id == profile.id,
+    ).all()
+    logs_by_session = {}
+    for log in exercise_logs:
+        logs_by_session.setdefault(log.session_id, []).append(log)
+
+    nutrition_logs = db.query(models.NutritionLog).filter(
+        models.NutritionLog.profile_id == profile.id,
+    ).order_by(
+        models.NutritionLog.log_date.desc(),
+        models.NutritionLog.id.desc(),
+    ).all()
+    checkins = db.query(models.ProgressCheckIn).filter(
+        models.ProgressCheckIn.profile_id == profile.id,
+    ).order_by(
+        models.ProgressCheckIn.checkin_date.desc(),
+        models.ProgressCheckIn.id.desc(),
+    ).all()
+    readiness_scores = db.query(models.ReadinessScore).filter(
+        models.ReadinessScore.user_id == profile.id,
+    ).order_by(
+        models.ReadinessScore.date.desc(),
+        models.ReadinessScore.id.desc(),
+    ).all()
+    targets_data = build_targets(profile, db)
+    workout_plan = generate_workout_plan(
+        profile.goal,
+        profile.experience_level,
+        profile.workout_days,
+        db,
+        "Gym",
+    )
+    diet_plan = generate_diet_plan(
+        profile.weight_kg,
+        profile.goal,
+        targets_data["goal_calories"],
+        profile.diet_preference,
+        profile.gender,
+        profile.experience_level,
+        db,
+    )
+    wearable_summary = build_wearable_summary(db, profile.id)
+    progress_analytics = generate_progress_analytics(profile, checkins)
+
+    return {
+        "exported_at": utcnow_iso(),
+        "format_version": "1.0",
+        "profile": serialize_profile(profile),
+        "fitness_report": targets_data["fitness_report"],
+        "nutrition_targets": targets_data["nutrition_targets"],
+        "workout_plan": workout_plan,
+        "diet_plan": diet_plan,
+        "workout_sessions": [
+            serialize_workout_session(session, logs_by_session.get(session.id, []))
+            for session in sessions
+        ],
+        "nutrition_logs": [serialize_nutrition_log(log) for log in nutrition_logs],
+        "checkins": [serialize_progress_checkin(checkin) for checkin in checkins],
+        "wearable": wearable_summary,
+        "readiness_scores": [
+            serialize_readiness_score(score) for score in readiness_scores
+        ],
+        "progress_analytics": progress_analytics,
+        "notes": [
+            "This export contains Fit Buddy account, plan, workout, diet, check-in, wearable, readiness, and progress data.",
+            "Password hashes, OAuth tokens, and internal auth tokens are intentionally excluded.",
+        ],
     }
 
 
@@ -2338,6 +2539,15 @@ def get_integrations_status(
         "whoop": whoop,
         "fitbit": fitbit,
     }
+
+
+@app.get("/data-export")
+def export_user_data(
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    profile = current_profile_from_request(request, db)
+    return build_user_data_export(db, profile)
 
 
 @app.get("/integrations/whoop/connect")

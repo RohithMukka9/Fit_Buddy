@@ -356,15 +356,17 @@ def _summarize_readiness(profile, db):
 
 
 def _summarize_wearable_habits(profile, db):
-    metric = db.query(models.WearableDailyMetric).filter(
+    recent_metrics = db.query(models.WearableDailyMetric).filter(
         models.WearableDailyMetric.user_id == profile.id,
     ).order_by(
         models.WearableDailyMetric.date.desc(),
         models.WearableDailyMetric.id.desc(),
-    ).first()
+    ).limit(7).all()
 
-    if not metric:
+    if not recent_metrics:
         return "Wearable Habit Signals: No synced wearable metrics yet."
+
+    metric = recent_metrics[0]
 
     lines = [
         "Wearable Habit Signals:",
@@ -383,6 +385,27 @@ def _summarize_wearable_habits(profile, db):
         lines.append("- Coaching priority: suggest easy walking before cutting calories further.")
     if metric.active_minutes is not None and metric.active_minutes >= 45:
         lines.append("- Coaching priority: support activity with hydration, protein, and carbs around training.")
+
+    averages = []
+    for field, label, suffix in [
+        ("sleep_minutes", "sleep", " min"),
+        ("steps", "steps", ""),
+        ("active_minutes", "active minutes", " min"),
+        ("calories_burned", "calories burned", " kcal"),
+        ("recovery_score", "recovery", "%"),
+        ("hrv", "HRV", ""),
+        ("resting_hr", "resting HR", " bpm"),
+    ]:
+        values = [
+            float(getattr(item, field))
+            for item in recent_metrics
+            if getattr(item, field) is not None
+        ]
+        if values:
+            averages.append(f"{label}: {round(sum(values) / len(values), 1)}{suffix}")
+
+    if averages:
+        lines.append(f"- Recent wearable averages ({len(recent_metrics)} synced days): " + "; ".join(averages) + ".")
 
     return "\n".join(lines)
 

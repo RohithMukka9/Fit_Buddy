@@ -172,6 +172,7 @@ export default function ProfilePage() {
   const [message, setMessage] = useState("");
   const [whoopFile, setWhoopFile] = useState<File | null>(null);
   const [whoopLoading, setWhoopLoading] = useState(false);
+  const [exportLoading, setExportLoading] = useState(false);
   const [whoopAnalysis, setWhoopAnalysis] = useState<WhoopAnalysis | null>(null);
   const [integrationStatus, setIntegrationStatus] = useState<IntegrationStatus | null>(null);
   const [integrationLoading, setIntegrationLoading] = useState(false);
@@ -518,6 +519,56 @@ export default function ProfilePage() {
       );
     } finally {
       setWhoopLoading(false);
+    }
+  }
+
+  async function handleDataExport() {
+    const token = localStorage.getItem("token");
+
+    if (!token) {
+      router.push("/signin");
+      return;
+    }
+
+    setExportLoading(true);
+    setMessage("");
+
+    try {
+      const response = await fetch(apiUrl("/data-export"), {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
+
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.detail || "Could not export your data.");
+      }
+
+      const exportData = await response.json();
+      const blob = new Blob([JSON.stringify(exportData, null, 2)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      const dateStamp = new Date().toISOString().slice(0, 10);
+      anchor.href = url;
+      anchor.download = `fit-buddy-data-${dateStamp}.json`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      setMessage("Your Fit Buddy data export is ready.");
+      setTimeout(() => setMessage(""), 3000);
+    } catch (error) {
+      console.error("Error exporting data:", error);
+      setMessage(
+        error instanceof Error
+          ? error.message
+          : "Could not export your data. Please try again.",
+      );
+    } finally {
+      setExportLoading(false);
     }
   }
 
@@ -958,6 +1009,31 @@ export default function ProfilePage() {
                     {passwordSaving ? "Updating..." : "Update password"}
                   </button>
                 </form>
+              </div>
+            </ProfileCard>
+
+            <ProfileCard title="Data Export" className="lg:col-span-3">
+              <div className="grid gap-5 lg:grid-cols-[1fr_auto] lg:items-center">
+                <div>
+                  <p className="text-lg font-black text-white">
+                    Download your Fit Buddy data
+                  </p>
+                  <p className="mt-2 max-w-3xl text-sm leading-6 text-[#c5c9ac]">
+                    Export your profile, plans, check-ins, logged workouts,
+                    nutrition logs, readiness scores, and synced wearable
+                    metrics as a JSON file. Password hashes and OAuth tokens are
+                    never included.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleDataExport}
+                  disabled={exportLoading}
+                  className="inline-flex items-center justify-center gap-3 rounded-xl border border-[#f97316]/40 bg-[#f97316]/10 px-6 py-4 text-sm font-black text-[#ffad6f] transition hover:border-[#f97316] hover:bg-[#f97316] hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  <span className="material-symbols-outlined">download</span>
+                  {exportLoading ? "Preparing..." : "Export data"}
+                </button>
               </div>
             </ProfileCard>
 
