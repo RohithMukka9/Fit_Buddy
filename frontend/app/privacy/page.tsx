@@ -1,12 +1,12 @@
 import type { Metadata } from "next";
-import Link from "next/link";
-import FitBuddyLogo from "@/components/FitBuddyLogo";
+import LegalPage from "@/components/LegalPage";
+import OuraDeletion from "@/components/OuraDeletion";
 import { siteConfig } from "@/lib/site";
 
 export const metadata: Metadata = {
   title: "Privacy Policy",
   description:
-    "Fit Buddy privacy policy covering account, fitness, nutrition, workout, wearable, and AI coaching data.",
+    "How Fit Buddy handles account, fitness, nutrition, and wearable data, including Oura Ring data.",
   alternates: {
     canonical: "/privacy",
   },
@@ -30,23 +30,31 @@ const policySections = [
   {
     title: "Wearable and health platform data",
     body: [
-      "If you connect a wearable provider or health platform, Fit Buddy may collect data from providers such as WHOOP, Fitbit, or Health Connect.",
+      "If you connect a wearable provider or health platform, Fit Buddy may collect data from providers such as WHOOP, Fitbit, Oura, or Health Connect.",
       "Wearable data may include sleep, recovery, HRV, resting heart rate, workouts, calories, steps, strain, body measurements, activity data, and similar health or fitness signals made available by the provider.",
       "You can use Fit Buddy without connecting a wearable integration, but some adaptive insights may not be available.",
+    ],
+  },
+  {
+    title: "Oura Ring",
+    body: [
+      "Connecting Oura is optional. In Profile, choose Connect Oura Ring to review permissions with Oura. You can choose which categories to share. When you select Sync Now, Fit Buddy requests up to 14 days of data for the categories you allow.",
+      "Fit Buddy uses sleep duration, sleep score, Oura Readiness, heart rate variability during sleep, lowest sleeping heart rate, steps, calories burned, and active minutes to show your latest readings. It calculates daily heart rate averages using UTC dates. For workouts, it uses the activity type, start and end times, duration, and calories to show your latest workout.",
+      "Fit Buddy processes Oura data for the current Profile view. It does not save Oura health records in your account, add them to your export, or use them for automatic workout completion, training guidance, nutrition suggestions, or AI coaching. Leaving the page or disconnecting clears the readings from view.",
     ],
   },
   {
     title: "How we use your data",
     body: [
       "Fit Buddy uses your information to personalize dashboard insights, workout plans, diet recommendations, readiness scores, progress analysis, and AI coaching.",
-      "Wearable data is used only to make Fit Buddy more adaptive to your recovery, activity, sleep, training, and consistency patterns.",
-      "We may also use aggregated app behavior to improve reliability, safety, and product quality, without selling your personal data.",
+      "WHOOP and Fitbit data can help Fit Buddy adapt workout and nutrition guidance to your recovery, activity, and sleep patterns.",
+      "We may use aggregated app behavior to improve reliability, safety, and product quality. This excludes Oura data.",
     ],
   },
   {
     title: "AI coaching",
     body: [
-      "The AI coaching experience may use your profile, workout history, diet logs, check-ins, wearable summaries, and recent progress to provide more relevant guidance.",
+      "When you use AI Trainer, Fit Buddy may send your question, recent conversation, profile, workout and nutrition records, check-ins, and WHOOP or Fitbit summaries to a configured AI service such as Google Gemini or xAI. Fit Buddy excludes data retrieved through the Oura API from AI prompts and model training.",
       "Fit Buddy is not a medical provider. AI coaching is for fitness planning and general wellness support, not diagnosis, treatment, or emergency care.",
     ],
   },
@@ -54,16 +62,20 @@ const policySections = [
     title: "Sharing and selling data",
     body: [
       "Fit Buddy does not sell your personal data.",
-      "We do not expose wearable provider access tokens to the frontend. Provider tokens are used only to connect, refresh, and sync wearable data for your account.",
+      "Fit Buddy encrypts wearable access and refresh tokens before storing them on the server. We use them to access the data you authorize, renew access, and request revocation when supported.",
       "We may share data only when needed to operate the app, comply with law, protect safety, or use trusted infrastructure providers that help run Fit Buddy.",
     ],
   },
   {
     title: "Your controls",
+    action: <OuraDeletion />,
     body: [
-      "You may disconnect wearable integrations from your Fit Buddy profile. Disconnecting stops future syncs from that provider.",
+      "In Profile, open Wearable Integrations and select Disconnect to stop future syncs. For Oura, Fit Buddy removes the stored tokens and asks Oura to revoke access. If revocation fails, Fit Buddy displays a message asking you to revoke access through Oura.",
+      "Disconnecting WHOOP or Fitbit keeps previously synced history. Select Export data in Profile to download your Fit Buddy information, including recent WHOOP and Fitbit records.",
+      "You can withdraw Oura permissions at any time. To remove your Oura connection and related data, select Disconnect in Profile or use the form below. The form sends a one-time code to your Fit Buddy account email. The code expires after 15 minutes. Fit Buddy removes the connection when you confirm deletion.",
+      "For help with Oura deletion, contact us at the email below. We will complete Oura data deletion requests within 72 hours.",
       "You can request deletion of your account data, fitness profile, workout data, diet data, wearable data, and related records by contacting us.",
-      "Some information may be retained temporarily when required for security, legal compliance, backup recovery, or abuse prevention.",
+      "For other Fit Buddy records, some information may be retained temporarily when required for security, legal compliance, backup recovery, or abuse prevention.",
     ],
   },
   {
@@ -83,93 +95,12 @@ const policySections = [
 
 export default function PrivacyPage() {
   return (
-    <main className="relative min-h-screen overflow-hidden bg-[#050505] text-white">
-      <div className="pointer-events-none fixed inset-0 opacity-35 [background-image:linear-gradient(to_right,rgba(255,255,255,0.05)_1px,transparent_1px),linear-gradient(to_bottom,rgba(255,255,255,0.05)_1px,transparent_1px)] [background-size:60px_60px]" />
-      <div className="pointer-events-none absolute left-[-220px] top-[160px] h-[620px] w-[620px] rounded-full bg-[#d4ff00]/14 blur-[170px]" />
-      <div className="pointer-events-none absolute bottom-[-260px] right-[-160px] h-[560px] w-[560px] rounded-full bg-[#f97316]/12 blur-[150px]" />
-
-      <header className="relative z-10 mx-auto flex max-w-6xl items-center justify-between px-6 py-7 lg:px-10">
-        <Link
-          href="/"
-          className="transition hover:scale-[1.02]"
-          aria-label="Fit Buddy home"
-        >
-          <FitBuddyLogo showTagline />
-        </Link>
-
-        <Link
-          href="/"
-          className="rounded-xl border border-white/15 bg-white/5 px-5 py-3 text-sm font-bold text-white transition hover:border-[#f97316]/60 hover:bg-[#f97316]/10 hover:text-[#ffcfad]"
-        >
-          Back home
-        </Link>
-      </header>
-
-      <section className="relative z-10 mx-auto max-w-6xl px-6 pb-20 pt-8 lg:px-10">
-        <div className="max-w-4xl">
-          <p className="text-sm font-black uppercase tracking-[0.28em] text-[#d4ff00]">
-            Privacy Policy
-          </p>
-          <h1 className="mt-5 text-5xl font-black leading-none tracking-[-0.04em] text-white md:text-7xl">
-            Your data should train your plan, not leave your control.
-          </h1>
-          <p className="mt-7 max-w-3xl text-lg leading-8 text-[#c5c9ac]">
-            This Privacy Policy explains how Fit Buddy collects and uses
-            information to power your AI fitness companion experience across
-            profile setup, workouts, nutrition, check-ins, wearable integrations,
-            readiness insights, and coaching.
-          </p>
-          <p className="mt-5 text-sm font-semibold text-[#8f9378]">
-            Last updated: June 28, 2026
-          </p>
-        </div>
-
-        <div className="mt-12 grid gap-5">
-          <section className="rounded-xl border border-[#d4ff00]/20 bg-[#121212]/80 p-6 shadow-[0_0_40px_rgba(212,255,0,0.06)] backdrop-blur-xl md:p-8">
-            <div className="grid gap-6 md:grid-cols-[220px_1fr]">
-              <div>
-                <p className="text-xs font-black uppercase tracking-[0.24em] text-[#f97316]">
-                  Snapshot
-                </p>
-                <h2 className="mt-3 text-2xl font-black text-white">
-                  Plain-English summary
-                </h2>
-              </div>
-              <div className="grid gap-4 text-base leading-7 text-[#d7dac6]">
-                <p>
-                  Fit Buddy uses your information to personalize your fitness
-                  experience. This includes your profile, plans, logs, check-ins,
-                  and wearable data if you choose to connect a provider.
-                </p>
-                <p>
-                  Wearable data is used only for app features like dashboard
-                  insights, workout guidance, diet recommendations, readiness
-                  scores, and AI coaching. Fit Buddy does not sell your personal
-                  data.
-                </p>
-              </div>
-            </div>
-          </section>
-
-          {policySections.map((section) => (
-            <section
-              key={section.title}
-              className="rounded-xl border border-white/10 bg-[#121212]/70 p-6 backdrop-blur-xl transition hover:border-[#f97316]/30 md:p-8"
-            >
-              <div className="grid gap-5 md:grid-cols-[220px_1fr]">
-                <h2 className="text-2xl font-black tracking-tight text-white">
-                  {section.title}
-                </h2>
-                <div className="grid gap-4 text-base leading-7 text-[#c5c9ac]">
-                  {section.body.map((paragraph) => (
-                    <p key={paragraph}>{paragraph}</p>
-                  ))}
-                </div>
-              </div>
-            </section>
-          ))}
-        </div>
-      </section>
-    </main>
+    <LegalPage
+      title="Privacy Policy"
+      introduction="This Privacy Policy explains how Fit Buddy collects and uses your profile, workout, nutrition, check-in, wearable, and coaching data."
+      updated="December 28, 2026"
+      sections={policySections}
+      relatedPage={{ href: "/terms", label: "Terms of Service" }}
+    />
   );
 }

@@ -303,6 +303,18 @@ export default function SignupPage() {
             </div>
           )}
 
+          <p className="mt-6 text-center text-sm leading-6 text-[#c5c9ac]">
+            By signing up, you agree to the{" "}
+            <Link href="/terms" className="font-semibold underline hover:text-white">
+              Terms of Service
+            </Link>
+            . Review the{" "}
+            <Link href="/privacy" className="font-semibold underline hover:text-white">
+              Privacy Policy
+            </Link>
+            {" "}to learn how Fit Buddy handles your data.
+          </p>
+
           <p className="mt-6 text-center text-sm text-[#c5c9ac]">
             Already have an account?{" "}
             <Link href="/signin" className="font-black text-[#f97316] transition hover:text-white">

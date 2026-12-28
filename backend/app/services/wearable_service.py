@@ -1,15 +1,18 @@
 import json
 import os
 import secrets
-import string
+from dataclasses import dataclass
+from typing import Callable
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
 
-import requests
+from sqlalchemy import select, update
 from cryptography.fernet import Fernet, InvalidToken
 
 from app import models
 from app.services.auth_service import utcnow_iso
+from app.services import oura, wearable_http
+from app.services.wearable_http import WearableConfigError, WearableProviderError, required_env
 
 
 WHOOP_PROVIDER = "whoop"
@@ -34,14 +37,6 @@ GOOGLE_HEALTH_SCOPES = [
     "https://www.googleapis.com/auth/googlehealth.profile.readonly",
     "https://www.googleapis.com/auth/googlehealth.sleep.readonly",
 ]
-
-
-class WearableConfigError(RuntimeError):
-    pass
-
-
-class WearableProviderError(RuntimeError):
-    pass
 
 
 def now_utc():
@@ -111,14 +106,6 @@ def kilojoule_to_calories(value):
     return round(number * 0.239006, 1)
 
 
-def whoop_env(name):
-    value = os.getenv(name)
-    if not value:
-        raise WearableConfigError(f"{name} is not configured")
-
-    return value
-
-
 def whoop_configured():
     return all(
         os.getenv(name)
@@ -129,14 +116,6 @@ def whoop_configured():
             "TOKEN_ENCRYPTION_KEY",
         ]
     )
-
-
-def google_health_env(name):
-    value = os.getenv(name)
-    if not value:
-        raise WearableConfigError(f"{name} is not configured")
-
-    return value
 
 
 def fitbit_configured():
@@ -179,19 +158,14 @@ def decrypt_token(encrypted_token):
         raise WearableConfigError("Stored wearable token could not be decrypted") from exc
 
 
-def generate_whoop_state():
-    alphabet = string.ascii_letters + string.digits
-    return "".join(secrets.choice(alphabet) for _ in range(8))
-
-
 def generate_oauth_state():
-    return generate_whoop_state()
+    return secrets.token_urlsafe(32)
 
 
 def whoop_authorization_url(state):
     params = {
-        "client_id": whoop_env("WHOOP_CLIENT_ID"),
-        "redirect_uri": whoop_env("WHOOP_REDIRECT_URI"),
+        "client_id": required_env("WHOOP_CLIENT_ID"),
+        "redirect_uri": required_env("WHOOP_REDIRECT_URI"),
         "response_type": "code",
         "scope": " ".join(WHOOP_SCOPES),
         "state": state,
@@ -201,8 +175,8 @@ def whoop_authorization_url(state):
 
 def fitbit_authorization_url(state):
     params = {
-        "client_id": google_health_env("GOOGLE_HEALTH_CLIENT_ID"),
-        "redirect_uri": google_health_env("GOOGLE_HEALTH_REDIRECT_URI"),
+        "client_id": required_env("GOOGLE_HEALTH_CLIENT_ID"),
+        "redirect_uri": required_env("GOOGLE_HEALTH_REDIRECT_URI"),
         "response_type": "code",
         "scope": " ".join(GOOGLE_HEALTH_SCOPES),
         "state": state,
@@ -215,23 +189,14 @@ def fitbit_authorization_url(state):
 def request_whoop_token(payload):
     data = {
         **payload,
-        "client_id": whoop_env("WHOOP_CLIENT_ID"),
-        "client_secret": whoop_env("WHOOP_CLIENT_SECRET"),
+        "client_id": required_env("WHOOP_CLIENT_ID"),
+        "client_secret": required_env("WHOOP_CLIENT_SECRET"),
     }
 
     if payload.get("grant_type") == "authorization_code":
-        data["redirect_uri"] = whoop_env("WHOOP_REDIRECT_URI")
+        data["redirect_uri"] = required_env("WHOOP_REDIRECT_URI")
 
-    response = requests.post(
-        WHOOP_TOKEN_URL,
-        data={key: value for key, value in data.items() if value},
-        timeout=20,
-    )
-
-    if not response.ok:
-        raise WearableProviderError("WHOOP token request failed")
-
-    return response.json()
+    return wearable_http.request_token(WHOOP_TOKEN_URL, data, "WHOOP")
 
 
 def exchange_whoop_code(code):
@@ -244,43 +209,61 @@ def exchange_whoop_code(code):
 def request_fitbit_token(payload):
     data = {
         **payload,
-        "client_id": google_health_env("GOOGLE_HEALTH_CLIENT_ID"),
-        "client_secret": google_health_env("GOOGLE_HEALTH_CLIENT_SECRET"),
+        "client_id": required_env("GOOGLE_HEALTH_CLIENT_ID"),
+        "client_secret": required_env("GOOGLE_HEALTH_CLIENT_SECRET"),
     }
 
-    response = requests.post(
-        GOOGLE_HEALTH_TOKEN_URL,
-        data={key: value for key, value in data.items() if value},
-        headers={"Content-Type": "application/x-www-form-urlencoded"},
-        timeout=20,
-    )
-
-    if not response.ok:
-        raise WearableProviderError("Google Health token request failed")
-
-    return response.json()
+    return wearable_http.request_token(GOOGLE_HEALTH_TOKEN_URL, data, "Google Health")
 
 
 def exchange_fitbit_code(code):
     return request_fitbit_token({
         "grant_type": "authorization_code",
         "code": code,
-        "redirect_uri": google_health_env("GOOGLE_HEALTH_REDIRECT_URI"),
+        "redirect_uri": required_env("GOOGLE_HEALTH_REDIRECT_URI"),
     })
 
 
 def token_expiry_iso(token_payload):
-    expires_in = int(token_payload.get("expires_in") or 3600)
-    return (now_utc() + timedelta(seconds=expires_in)).isoformat()
+    try:
+        expires_in = int(token_payload.get("expires_in", 3600))
+        if expires_in <= 0:
+            raise ValueError
+        return (now_utc() + timedelta(seconds=expires_in)).isoformat()
+    except (TypeError, ValueError, OverflowError):
+        raise WearableProviderError("Invalid wearable token expiry.") from None
 
 
-def upsert_wearable_connection(db, user_id, provider, token_payload):
+def lock_profile(db, user_id):
+    # Serialize connection changes and final writes for one user.
+    profile = models.UserProfile
+    if db.get_bind().dialect.name == "sqlite":
+        # SQLite ignores FOR UPDATE. Acquire its write lock before reading.
+        db.execute(update(profile).where(profile.id == user_id).values(id=profile.id))
+    else:
+        db.execute(select(profile.id).where(profile.id == user_id).with_for_update())
+
+
+def current_connection(db, connection):
+    lock_profile(db, connection.user_id)
+    connected_at = connection.connected_at
+    current = db.get(models.WearableConnection, connection.id, populate_existing=True)
+    if current is None or current.connected_at != connected_at:
+        raise WearableProviderError("Wearable connection changed during sync. Try again.")
+    return current
+
+
+def upsert_wearable_connection(db, user_id, provider, token_payload, *, refreshing=False):
+    if not refreshing:
+        lock_profile(db, user_id)
     connection = db.query(models.WearableConnection).filter(
         models.WearableConnection.user_id == user_id,
         models.WearableConnection.provider == provider,
     ).first()
 
     if not connection:
+        if refreshing:
+            raise WearableProviderError("Wearable disconnected during refresh.")
         connection = models.WearableConnection(
             user_id=user_id,
             provider=provider,
@@ -290,7 +273,7 @@ def upsert_wearable_connection(db, user_id, provider, token_payload):
         db.add(connection)
 
     refresh_token = token_payload.get("refresh_token")
-    existing_refresh = connection.refresh_token_encrypted
+    existing_refresh = connection.refresh_token_encrypted if refreshing or provider == FITBIT_PROVIDER else None
 
     connection.access_token_encrypted = encrypt_token(token_payload.get("access_token"))
     connection.refresh_token_encrypted = (
@@ -299,88 +282,69 @@ def upsert_wearable_connection(db, user_id, provider, token_payload):
         else existing_refresh
     )
     connection.expires_at = token_expiry_iso(token_payload)
-    connection.scopes = token_payload.get("scope") or " ".join(WHOOP_SCOPES)
+    scopes = token_payload.get("scope")
+    if scopes is not None or not refreshing:
+        connection.scopes = scopes
+    if not refreshing:
+        connection.connected_at = utcnow_iso()
+        connection.last_synced_at = None
     db.commit()
     db.refresh(connection)
     return connection
 
 
-def refresh_whoop_connection(db, connection):
+def refresh_connection(db, connection):
+    # Oura refresh tokens are single-use. Re-read after locking so a concurrent
+    # request can reuse the newly rotated credentials.
+    previous = connection.access_token_encrypted
+    connection = current_connection(db, connection)
+    if connection.access_token_encrypted != previous:
+        db.commit()
+        return connection
     refresh_token = decrypt_token(connection.refresh_token_encrypted)
     if not refresh_token:
-        raise WearableProviderError("WHOOP refresh token is missing")
-
-    token_payload = request_whoop_token({
-        "grant_type": "refresh_token",
-        "refresh_token": refresh_token,
-        "scope": "offline",
-    })
+        raise WearableProviderError("Missing refresh token. Please reconnect.")
+    provider = PROVIDERS[connection.provider]
+    payload = provider.refresh(refresh_token)
     return upsert_wearable_connection(
-        db,
-        connection.user_id,
-        WHOOP_PROVIDER,
-        token_payload,
-    )
-
-
-def refresh_fitbit_connection(db, connection):
-    refresh_token = decrypt_token(connection.refresh_token_encrypted)
-    if not refresh_token:
-        raise WearableProviderError("Fitbit refresh token is missing")
-
-    token_payload = request_fitbit_token({
-        "grant_type": "refresh_token",
-        "refresh_token": refresh_token,
-    })
-    return upsert_wearable_connection(
-        db,
-        connection.user_id,
-        FITBIT_PROVIDER,
-        token_payload,
+        db, connection.user_id, connection.provider, payload, refreshing=True
     )
 
 
 def access_token_for_connection(db, connection):
     expires_at = parse_iso_datetime(connection.expires_at)
-
     if expires_at and expires_at <= now_utc() + timedelta(seconds=60):
-        if connection.provider == FITBIT_PROVIDER:
-            connection = refresh_fitbit_connection(db, connection)
-        else:
-            connection = refresh_whoop_connection(db, connection)
-
+        connection = refresh_connection(db, connection)
     return decrypt_token(connection.access_token_encrypted), connection
 
 
-def whoop_get(db, connection, path, params=None):
+def provider_request(db, connection, path, *, params=None, payload=None):
+    provider = PROVIDERS[connection.provider]
     access_token, connection = access_token_for_connection(db, connection)
-
-    response = requests.get(
-        f"{WHOOP_API_BASE_URL}{path}",
-        headers={"Authorization": f"Bearer {access_token}"},
-        params=params or {},
-        timeout=25,
-    )
-
-    if response.status_code == 401:
-        connection = refresh_whoop_connection(db, connection)
-        access_token = decrypt_token(connection.access_token_encrypted)
-        response = requests.get(
-            f"{WHOOP_API_BASE_URL}{path}",
-            headers={"Authorization": f"Bearer {access_token}"},
-            params=params or {},
-            timeout=25,
+    for attempt in range(2):
+        response = wearable_http.request(
+            "POST" if payload is not None else "GET",
+            f"{provider.api_url}{path}",
+            headers={**provider.headers, "Authorization": f"Bearer {access_token}"},
+            params=params,
+            json=payload,
         )
+        if response.status_code != 401 or attempt:
+            break
+        connection = refresh_connection(db, connection)
+        access_token = decrypt_token(connection.access_token_encrypted)
+    message = f"{provider.label} data request failed. Check access and try again."
+    return wearable_http.json_response(response, message), connection
 
-    if not response.ok:
-        raise WearableProviderError(f"WHOOP request failed for {path}")
 
-    return response.json(), connection
+def whoop_get(db, connection, path, params=None):
+    return provider_request(db, connection, path, params=params)
 
 
 def whoop_collection(db, connection, path, params=None):
     records = []
     next_token = None
+    seen = set()
 
     while True:
         request_params = dict(params or {})
@@ -400,64 +364,17 @@ def whoop_collection(db, connection, path, params=None):
 
         if not next_token:
             return records, connection
+        if not isinstance(next_token, str) or next_token in seen:
+            raise WearableProviderError("Invalid WHOOP pagination.")
+        seen.add(next_token)
 
 
 def fitbit_get(db, connection, path, params=None):
-    access_token, connection = access_token_for_connection(db, connection)
-
-    response = requests.get(
-        f"{GOOGLE_HEALTH_API_BASE_URL}{path}",
-        headers={"Authorization": f"Bearer {access_token}"},
-        params=params or {},
-        timeout=25,
-    )
-
-    if response.status_code == 401:
-        connection = refresh_fitbit_connection(db, connection)
-        access_token = decrypt_token(connection.access_token_encrypted)
-        response = requests.get(
-            f"{GOOGLE_HEALTH_API_BASE_URL}{path}",
-            headers={"Authorization": f"Bearer {access_token}"},
-            params=params or {},
-            timeout=25,
-        )
-
-    if not response.ok:
-        raise WearableProviderError(f"Google Health request failed for {path}")
-
-    return response.json(), connection
+    return provider_request(db, connection, path, params=params)
 
 
 def fitbit_post(db, connection, path, payload=None):
-    access_token, connection = access_token_for_connection(db, connection)
-
-    response = requests.post(
-        f"{GOOGLE_HEALTH_API_BASE_URL}{path}",
-        headers={
-            "Authorization": f"Bearer {access_token}",
-            "Content-Type": "application/json",
-        },
-        json=payload or {},
-        timeout=25,
-    )
-
-    if response.status_code == 401:
-        connection = refresh_fitbit_connection(db, connection)
-        access_token = decrypt_token(connection.access_token_encrypted)
-        response = requests.post(
-            f"{GOOGLE_HEALTH_API_BASE_URL}{path}",
-            headers={
-                "Authorization": f"Bearer {access_token}",
-                "Content-Type": "application/json",
-            },
-            json=payload or {},
-            timeout=25,
-        )
-
-    if not response.ok:
-        raise WearableProviderError(f"Google Health request failed for {path}")
-
-    return response.json(), connection
+    return provider_request(db, connection, path, payload=payload or {})
 
 
 def score_value(record, *path):
@@ -534,8 +451,24 @@ def upsert_daily_metric(db, user_id, provider, date_key, values):
     return metric
 
 
+def normalize_whoop_workout(workout):
+    score = workout.get("score") or {}
+    return {
+        "provider_workout_id": workout.get("id") or workout.get("workout_id"),
+        "workout_type": workout.get("sport_name") or workout.get("sport_id") or "Workout",
+        "started_at": workout.get("start"),
+        "ended_at": workout.get("end"),
+        "duration_minutes": duration_minutes(workout.get("start"), workout.get("end")),
+        "calories": kilojoule_to_calories(score.get("kilojoule")),
+        "avg_hr": score.get("average_heart_rate"),
+        "max_hr": score.get("max_heart_rate"),
+        "strain": score.get("strain"),
+        "source_payload": workout,
+    }
+
+
 def upsert_workout(db, user_id, provider, workout):
-    provider_workout_id = str(workout.get("id") or workout.get("workout_id") or "")
+    provider_workout_id = str(workout.get("provider_workout_id") or "")
     if not provider_workout_id:
         return None
 
@@ -550,60 +483,51 @@ def upsert_workout(db, user_id, provider, workout):
             user_id=user_id,
             provider=provider,
             provider_workout_id=provider_workout_id,
-            synced_at=utcnow_iso(),
-        )
-        db.add(stored)
-
-    score = workout.get("score") or {}
-    stored.workout_type = str(workout.get("sport_name") or workout.get("sport_id") or "Workout")
-    stored.started_at = iso_or_none(workout.get("start"))
-    stored.ended_at = iso_or_none(workout.get("end"))
-    stored.duration_minutes = duration_minutes(workout.get("start"), workout.get("end"))
-    stored.calories = kilojoule_to_calories(score.get("kilojoule"))
-    stored.avg_hr = safe_number(score.get("average_heart_rate"))
-    stored.max_hr = safe_number(score.get("max_heart_rate"))
-    stored.strain = safe_number(score.get("strain"))
-    stored.source_payload = json.dumps(workout)
-    stored.synced_at = utcnow_iso()
-    return stored
-
-
-def upsert_fitbit_workout(db, user_id, workout):
-    provider_workout_id = str(
-        workout.get("name")
-        or workout.get("id")
-        or workout.get("provider_workout_id")
-        or ""
-    )
-    if not provider_workout_id:
-        return None
-
-    stored = db.query(models.WearableWorkout).filter(
-        models.WearableWorkout.user_id == user_id,
-        models.WearableWorkout.provider == FITBIT_PROVIDER,
-        models.WearableWorkout.provider_workout_id == provider_workout_id,
-    ).first()
-
-    if not stored:
-        stored = models.WearableWorkout(
-            user_id=user_id,
-            provider=FITBIT_PROVIDER,
-            provider_workout_id=provider_workout_id,
-            synced_at=utcnow_iso(),
         )
         db.add(stored)
 
     stored.workout_type = str(workout.get("workout_type") or "Workout")
     stored.started_at = iso_or_none(workout.get("started_at"))
     stored.ended_at = iso_or_none(workout.get("ended_at"))
-    stored.duration_minutes = safe_number(workout.get("duration_minutes"))
-    stored.calories = safe_number(workout.get("calories"))
-    stored.avg_hr = safe_number(workout.get("avg_hr"))
-    stored.max_hr = None
-    stored.strain = None
-    stored.source_payload = json.dumps(workout)
+    for field in ("duration_minutes", "calories", "avg_hr", "max_hr", "strain"):
+        setattr(stored, field, safe_number(workout.get(field)))
+    stored.source_payload = json.dumps(workout.get("source_payload", workout))
     stored.synced_at = utcnow_iso()
     return stored
+
+
+def save_sync(db, connection, metrics, workouts):
+    user_id, provider = connection.user_id, connection.provider
+    if provider == oura.PROVIDER:
+        raise WearableProviderError("Oura data is available for the current view only.")
+    current = current_connection(db, connection)
+    for day, values in metrics.items():
+        upsert_daily_metric(db, user_id, provider, day, values)
+    unique_workouts = {
+        str(row["provider_workout_id"]): row for row in workouts if row.get("provider_workout_id")
+    }
+    for row in unique_workouts.values():
+        upsert_workout(db, user_id, provider, row)
+    current.last_synced_at = utcnow_iso()
+    db.commit()
+    return {
+        "provider": provider,
+        "daily_metrics_synced": len(metrics),
+        "workouts_synced": len(unique_workouts),
+        "last_synced_at": current.last_synced_at,
+    }
+
+
+def active_provider(db, user_id):
+    connection = db.query(models.WearableConnection).filter(
+        models.WearableConnection.user_id == user_id,
+        models.WearableConnection.provider != oura.PROVIDER,
+        models.WearableConnection.last_synced_at.is_not(None),
+    ).order_by(
+        models.WearableConnection.last_synced_at.desc(),
+        models.WearableConnection.id.asc(),
+    ).first()
+    return connection.provider if connection else None
 
 
 def latest_wearable_summary(db, user_id, provider=WHOOP_PROVIDER):
@@ -611,10 +535,19 @@ def latest_wearable_summary(db, user_id, provider=WHOOP_PROVIDER):
         models.WearableConnection.user_id == user_id,
         models.WearableConnection.provider == provider,
     ).first()
-    latest_metric = db.query(models.WearableDailyMetric).filter(
+    if provider == oura.PROVIDER:
+        return {
+            "connected": connection is not None,
+            "provider": provider if connection else None,
+            "last_synced_at": None,
+            "latest_metrics": None,
+            "latest_workout": None,
+        }
+    daily = db.query(models.WearableDailyMetric).filter(
         models.WearableDailyMetric.user_id == user_id,
         models.WearableDailyMetric.provider == provider,
-    ).order_by(models.WearableDailyMetric.date.desc()).first()
+    ).order_by(models.WearableDailyMetric.date.desc())
+    latest_metric = daily.first()
     latest_workout = db.query(models.WearableWorkout).filter(
         models.WearableWorkout.user_id == user_id,
         models.WearableWorkout.provider == provider,
@@ -772,25 +705,7 @@ def sync_whoop_data(db, connection):
             body_measurement,
         )
 
-    daily_written = 0
-    for date_key, values in metrics_by_date.items():
-        upsert_daily_metric(db, connection.user_id, WHOOP_PROVIDER, date_key, values)
-        daily_written += 1
-
-    workout_written = 0
-    for workout in workouts:
-        if upsert_workout(db, connection.user_id, WHOOP_PROVIDER, workout):
-            workout_written += 1
-
-    connection.last_synced_at = utcnow_iso()
-    db.commit()
-
-    return {
-        "provider": WHOOP_PROVIDER,
-        "daily_metrics_synced": daily_written,
-        "workouts_synced": workout_written,
-        "last_synced_at": connection.last_synced_at,
-    }
+    return save_sync(db, connection, metrics_by_date, map(normalize_whoop_workout, workouts))
 
 
 def civil_date(date_value):
@@ -867,15 +782,20 @@ def google_health_rollup(db, connection, data_type, date_key):
 
 
 def google_health_list(db, connection, data_type, filter_value, page_size=100):
-    return fitbit_get(
-        db,
-        connection,
-        f"/users/me/dataTypes/{data_type}/dataPoints",
-        {
-            "filter": filter_value,
-            "pageSize": page_size,
-        },
-    )
+    path = f"/users/me/dataTypes/{data_type}/dataPoints"
+    params = {"filter": filter_value, "pageSize": page_size}
+    data_points = []
+    seen = set()
+    while True:
+        payload, connection = fitbit_get(db, connection, path, params)
+        data_points.extend(google_health_data_points(payload))
+        cursor = payload.get("nextPageToken") or payload.get("next_page_token")
+        if not cursor:
+            return {"dataPoints": data_points}, connection
+        if not isinstance(cursor, str) or cursor in seen:
+            raise WearableProviderError("Invalid Google Health pagination.")
+        seen.add(cursor)
+        params["pageToken"] = cursor
 
 
 def google_health_data_points(payload):
@@ -968,7 +888,7 @@ def google_health_workout_from_data_point(data_point):
 def sync_fitbit_data(db, connection):
     end = now_utc().date()
     start = end - timedelta(days=13)
-    daily_written = 0
+    metrics = {}
 
     rollups = {
         "steps": ("steps", "steps"),
@@ -1008,10 +928,9 @@ def sync_fitbit_data(db, connection):
         except WearableProviderError:
             pass
 
-        upsert_daily_metric(db, connection.user_id, FITBIT_PROVIDER, date_key, values)
-        daily_written += 1
+        metrics[date_key] = values
 
-    workout_written = 0
+    workouts = []
     try:
         workouts_payload, connection = google_health_list(
             db,
@@ -1022,17 +941,82 @@ def sync_fitbit_data(db, connection):
         )
         for data_point in google_health_data_points(workouts_payload):
             workout = google_health_workout_from_data_point(data_point)
-            if upsert_fitbit_workout(db, connection.user_id, workout):
-                workout_written += 1
+            workouts.append(workout)
     except WearableProviderError:
         pass
 
-    connection.last_synced_at = utcnow_iso()
-    db.commit()
+    return save_sync(db, connection, metrics, workouts)
+
+
+def sync_oura_data(db, connection):
+    # Only the requesting user's current view receives health data. Keep Oura
+    # out of stored history, workout matching, readiness scores and AI inputs.
+    def fetch(name, params):
+        payload, _ = provider_request(db, connection, f"/{name}", params=params)
+        return payload
+
+    scopes = connection.scopes.split() if connection.scopes is not None else None
+    metrics, workouts, unavailable = oura.collect(fetch, scopes, now_utc())
+    current_connection(db, connection)
+    latest = max(metrics, default=None)
+    sleep_day = max((day for day, values in metrics.items() if "sleep_minutes" in values), default=None)
+    workout = max(workouts, key=lambda row: parse_iso_datetime(row["started_at"]), default=None)
+    if workout:
+        workout.pop("provider_workout_id")
+
+    def view(day):
+        if not day:
+            return None
+        return {"date": day, "recovery_score": None, "resting_hr": None, **metrics[day]}
 
     return {
-        "provider": FITBIT_PROVIDER,
-        "daily_metrics_synced": daily_written,
-        "workouts_synced": workout_written,
-        "last_synced_at": connection.last_synced_at,
+        "provider": oura.PROVIDER,
+        "daily_metrics_synced": len(metrics),
+        "workouts_synced": len(workouts),
+        "unavailable": unavailable,
+        "status": {
+            "connected": True,
+            "provider": oura.PROVIDER,
+            "last_synced_at": utcnow_iso(),
+            "latest_metrics": view(latest),
+            "latest_sleep": view(sleep_day),
+            "latest_workout": workout,
+        },
     }
+
+
+@dataclass(frozen=True)
+class WearableProvider:
+    label: str
+    api_url: str
+    configured: Callable
+    authorize: Callable
+    exchange: Callable
+    refresh: Callable
+    sync: Callable
+    headers: dict
+    revoke: Callable | None = None
+
+
+PROVIDERS = {
+    WHOOP_PROVIDER: WearableProvider(
+        "WHOOP", WHOOP_API_BASE_URL, whoop_configured,
+        lambda state: (whoop_authorization_url(state), None),
+        lambda code, verifier: exchange_whoop_code(code),
+        lambda token: request_whoop_token({
+            "grant_type": "refresh_token", "refresh_token": token, "scope": "offline",
+        }),
+        sync_whoop_data, {},
+    ),
+    FITBIT_PROVIDER: WearableProvider(
+        "Fitbit", GOOGLE_HEALTH_API_BASE_URL, fitbit_configured,
+        lambda state: (fitbit_authorization_url(state), None),
+        lambda code, verifier: exchange_fitbit_code(code),
+        lambda token: request_fitbit_token({"grant_type": "refresh_token", "refresh_token": token}),
+        sync_fitbit_data, {},
+    ),
+    oura.PROVIDER: WearableProvider(
+        "Oura", oura.API_URL, oura.configured, oura.authorization_url, oura.exchange_code,
+        oura.refresh, sync_oura_data, oura.HEADERS, oura.revoke,
+    ),
+}

@@ -53,10 +53,7 @@ def send_auth_email(to_email: str, subject: str, body: str):
     api_key = os.getenv("SENDGRID_API_KEY")
     from_email = os.getenv("SENDGRID_FROM")
 
-    print(f"SendGrid from email: {from_email or 'not configured'}")
-
     if not api_key or not from_email:
-        print("SendGrid email send failure: missing SENDGRID_API_KEY or SENDGRID_FROM")
         return False
 
     reset_link = ""
@@ -66,7 +63,11 @@ def send_auth_email(to_email: str, subject: str, body: str):
             break
 
     text_content = body
-    html_content = reset_email_html(reset_link) if reset_link else html.escape(body)
+    html_content = (
+        reset_email_html(reset_link)
+        if reset_link and subject == "Reset your Fit Buddy password"
+        else html.escape(body).replace("\n", "<br>")
+    )
     payload = {
         "personalizations": [
             {
@@ -74,7 +75,7 @@ def send_auth_email(to_email: str, subject: str, body: str):
             }
         ],
         "from": {"email": from_email},
-        "subject": "Fit Buddy Password Reset",
+        "subject": subject,
         "content": [
             {
                 "type": "text/plain",
@@ -97,15 +98,7 @@ def send_auth_email(to_email: str, subject: str, body: str):
             json=payload,
             timeout=15,
         )
-    except requests.RequestException as exc:
-        print(f"SendGrid email send failure: {exc.__class__.__name__}")
+    except requests.RequestException:
         return False
 
-    print(f"SendGrid status code: {response.status_code}")
-
-    if response.status_code == 202:
-        print("SendGrid email send success")
-        return True
-
-    print(f"SendGrid email send failure: {response.status_code} {response.text}")
-    return False
+    return response.status_code == 202

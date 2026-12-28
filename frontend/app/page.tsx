@@ -234,6 +234,14 @@ export default function HomePage() {
           />
         </div>
       </section>
+      <footer className="relative mx-auto flex max-w-7xl flex-wrap gap-6 px-6 pb-10 text-sm font-semibold text-[#c5c9ac] lg:px-10">
+        <Link href="/terms" className="hover:text-white hover:underline">
+          Terms of Service
+        </Link>
+        <Link href="/privacy" className="hover:text-white hover:underline">
+          Privacy Policy
+        </Link>
+      </footer>
     </main>
   );
 }

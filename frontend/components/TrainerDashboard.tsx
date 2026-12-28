@@ -301,7 +301,7 @@ export default function TrainerDashboard({
                 <p className="mt-2 max-w-3xl text-sm leading-6 text-[#c5c9ac]">
                   {adaptiveWorkout?.intensity_note ||
                     wearableSummary?.recommendation ||
-                    "Connect WHOOP or Fitbit to bring sleep, recovery, steps, active minutes, calories, and detected workouts into Fit Buddy."}
+                    "Connect WHOOP or Fitbit for adaptive guidance. View Oura readings in Profile."}
                 </p>
               </div>
               <Link

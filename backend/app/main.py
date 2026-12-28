@@ -1,6 +1,7 @@
 import csv
 import io
 import json
+import logging
 import os
 import re
 import zipfile
@@ -8,9 +9,9 @@ from urllib.parse import urlencode
 
 import requests
 from fastapi import FastAPI, Depends, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import inspect, text
+from sqlalchemy import inspect, text, update
 
 from app.database import Base, engine, SessionLocal
 from app import models, schemas
@@ -52,22 +53,25 @@ from app.services.auth_service import (
 )
 from app.services.email_service import frontend_url, send_auth_email
 from app.services.wearable_service import (
+    PROVIDERS,
     FITBIT_PROVIDER,
-    WHOOP_PROVIDER,
     WearableConfigError,
     WearableProviderError,
-    exchange_fitbit_code,
-    exchange_whoop_code,
-    fitbit_authorization_url,
-    fitbit_configured,
+    active_provider,
+    decrypt_token,
+    encrypt_token,
     generate_oauth_state,
     latest_wearable_summary,
-    sync_fitbit_data,
-    sync_whoop_data,
+    lock_profile,
+    serialize_daily_metric,
+    serialize_workout,
+    token_cipher,
     upsert_wearable_connection,
-    whoop_authorization_url,
-    whoop_configured,
 )
+from app.services.oura import PROVIDER as OURA_PROVIDER
+from app.services.wearable_http import WearablePermissionError, WearableRateLimitError
+
+OURA_DELETION_PURPOSE = "oura_deletion"
 
 Base.metadata.create_all(bind=engine)
 
@@ -118,6 +122,17 @@ def ensure_schema_columns():
 
 ensure_schema_columns()
 
+class RedactIntegrationQueries(logging.Filter):
+    def filter(self, record):
+        # Uvicorn's access logger puts the full path with query in argument 3.
+        if isinstance(record.args, tuple) and len(record.args) == 5:
+            path = record.args[2]
+            if isinstance(path, str) and (path.startswith("/integrations/") or path.startswith("/me?")):
+                record.args = (*record.args[:2], path.partition("?")[0], *record.args[3:])
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(RedactIntegrationQueries())
 app = FastAPI()
 
 def get_cors_origins():
@@ -253,6 +268,12 @@ def request_token(request):
     if authorization.lower().startswith("bearer "):
         return authorization.split(" ", 1)[1].strip()
 
+    if request.url.path.startswith("/integrations/"):
+        # Keep legacy navigation links for the two original providers.
+        if request.method != "GET" or request.url.path not in (
+            "/integrations/whoop/connect", "/integrations/fitbit/connect",
+        ):
+            return None
     return request.query_params.get("token")
 
 
@@ -289,11 +310,14 @@ def integration_redirect(provider, status, reason=None):
     if reason:
         params["reason"] = reason
 
-    return frontend_redirect(f"/profile?{urlencode(params)}")
+    response = frontend_redirect(f"/profile?{urlencode(params)}")
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def today_iso():
-    return datetime.utcnow().date().isoformat()
+    return utcnow().date().isoformat()
 
 
 def parse_iso_date(value):
@@ -430,10 +454,9 @@ def diet_score_from_summary(summary, targets):
 
 
 def provider_label(provider):
-    return {
-        WHOOP_PROVIDER: "WHOOP",
-        FITBIT_PROVIDER: "Fitbit via Google Health",
-    }.get(provider or "", provider or "Wearable")
+    if provider == FITBIT_PROVIDER:
+        return "Fitbit via Google Health"
+    return PROVIDERS[provider].label if provider in PROVIDERS else provider or "Wearable"
 
 
 def safe_float(value):
@@ -444,18 +467,25 @@ def safe_float(value):
 
 
 def latest_metric_for_user(db, profile_id):
-    return db.query(models.WearableDailyMetric).filter(
+    # Use the same active provider for the dashboard and workout plan.
+    provider = active_provider(db, profile_id)
+    if not provider:
+        return None
+    daily = db.query(models.WearableDailyMetric).filter(
         models.WearableDailyMetric.user_id == profile_id,
+        models.WearableDailyMetric.provider == provider,
     ).order_by(
         models.WearableDailyMetric.date.desc(),
         models.WearableDailyMetric.id.desc(),
-    ).first()
+    )
+    return daily.first()
 
 
-def wearable_metric_baselines(db, profile_id, before_date):
+def wearable_metric_baselines(db, profile_id, before_date, provider):
     metrics = db.query(models.WearableDailyMetric).filter(
         models.WearableDailyMetric.user_id == profile_id,
         models.WearableDailyMetric.date < before_date,
+        models.WearableDailyMetric.provider == provider,
     ).order_by(
         models.WearableDailyMetric.date.desc(),
     ).limit(14).all()
@@ -491,7 +521,7 @@ def calculate_readiness_from_metric(db, profile_id, metric):
             "readiness_status": None,
             "readiness_label": None,
             "readiness_score": None,
-            "main_reason": "No wearable data has been synced yet.",
+            "main_reason": "Sync wearable sleep or recovery data for training guidance.",
             "workout_adjustment": "Follow the planned workout until wearable readiness is available.",
             "diet_adjustment": "Keep today close to your planned calories, protein, and hydration targets.",
             "signals": {},
@@ -502,7 +532,7 @@ def calculate_readiness_from_metric(db, profile_id, metric):
     strain = safe_float(metric.strain)
     resting_hr = safe_float(metric.resting_hr)
     hrv = safe_float(metric.hrv)
-    baselines = wearable_metric_baselines(db, profile_id, metric.date)
+    baselines = wearable_metric_baselines(db, profile_id, metric.date, metric.provider)
     signals = {
         "date": metric.date,
         "provider": metric.provider,
@@ -747,10 +777,15 @@ def next_uncompleted_workout_day(db, profile_id, workout_plan, workout_date):
 
 
 def auto_match_wearable_workouts(db, profile, workout_plan):
+    lock_profile(db, profile.id)
     today = today_iso()
     next_day = next_uncompleted_workout_day(db, profile.id, workout_plan, today)
     unmatched = db.query(models.WearableWorkout).filter(
         models.WearableWorkout.user_id == profile.id,
+        models.WearableWorkout.provider != OURA_PROVIDER,
+        models.WearableWorkout.provider.in_(
+            db.query(models.WearableConnection.provider).filter_by(user_id=profile.id)
+        ),
         models.WearableWorkout.matched_fitbuddy_session_id.is_(None),
     ).order_by(
         models.WearableWorkout.started_at.desc(),
@@ -805,8 +840,7 @@ def auto_match_wearable_workouts(db, profile, workout_plan):
                 completed_at=wearable_workout.ended_at or utcnow_iso(),
             )
             db.add(session)
-            db.commit()
-            db.refresh(session)
+            db.flush()
 
             for exercise in exercises:
                 db.add(models.ExerciseLog(
@@ -962,7 +996,7 @@ def build_habit_insights(profile, wearable_summary, adaptive_workout, adaptive_d
     if not wearable_summary.get("connected"):
         insights.append({
             "title": "Connect a wearable",
-            "body": "Sync WHOOP or Fitbit to unlock adaptive readiness, calorie, workout, and recovery insights.",
+            "body": "Sync WHOOP or Fitbit for adaptive guidance. View Oura readings in Profile.",
             "priority": "medium",
             "href": "/profile",
             "icon": "monitor_heart",
@@ -1057,9 +1091,10 @@ def build_smart_notifications(habit_insights, wearable_workout_detection):
 
 
 def wearable_history(db, profile_id, days=30):
-    start_date = (datetime.utcnow().date() - timedelta(days=max(days, 1) - 1)).isoformat()
+    start_date = (utcnow().date() - timedelta(days=max(days, 1) - 1)).isoformat()
     metrics = db.query(models.WearableDailyMetric).filter(
         models.WearableDailyMetric.user_id == profile_id,
+        models.WearableDailyMetric.provider != OURA_PROVIDER,
         models.WearableDailyMetric.date >= start_date,
     ).order_by(
         models.WearableDailyMetric.date.asc(),
@@ -1068,6 +1103,7 @@ def wearable_history(db, profile_id, days=30):
 
     workouts = db.query(models.WearableWorkout).filter(
         models.WearableWorkout.user_id == profile_id,
+        models.WearableWorkout.provider != OURA_PROVIDER,
     ).order_by(
         models.WearableWorkout.started_at.desc(),
         models.WearableWorkout.id.desc(),
@@ -1087,7 +1123,7 @@ def wearable_history(db, profile_id, days=30):
 def build_wearable_summary(db, profile_id):
     provider_summaries = []
 
-    for provider in [WHOOP_PROVIDER, FITBIT_PROVIDER]:
+    for provider in PROVIDERS:
         summary = latest_wearable_summary(db, profile_id, provider)
         summary["provider"] = provider
         summary["label"] = provider_label(provider)
@@ -1096,7 +1132,7 @@ def build_wearable_summary(db, profile_id):
     connected_summaries = [
         summary
         for summary in provider_summaries
-        if summary.get("connected")
+        if summary.get("connected") and summary["provider"] != OURA_PROVIDER
     ]
 
     readiness = build_readiness_summary(db, profile_id)
@@ -1121,7 +1157,7 @@ def build_wearable_summary(db, profile_id):
             "readiness_score": readiness.get("readiness_score"),
             "readiness": readiness,
             "history": wearable_history(db, profile_id, 30),
-            "recommendation": "Connect WHOOP or Fitbit to unlock adaptive training insights.",
+            "recommendation": "Connect WHOOP or Fitbit for adaptive guidance. View Oura readings in Profile.",
         }
 
     selected = sorted(
@@ -1342,15 +1378,7 @@ def build_user_data_export(db, profile):
         db,
         "Gym",
     )
-    diet_plan = generate_diet_plan(
-        profile.weight_kg,
-        profile.goal,
-        targets_data["goal_calories"],
-        profile.diet_preference,
-        profile.gender,
-        profile.experience_level,
-        db,
-    )
+    diet_plan = targets_data["diet_plan"]
     wearable_summary = build_wearable_summary(db, profile.id)
     progress_analytics = generate_progress_analytics(profile, checkins)
 
@@ -2529,15 +2557,15 @@ def get_integrations_status(
     db: Session = Depends(get_db),
 ):
     profile = current_profile_from_request(request, db)
-    whoop = latest_wearable_summary(db, profile.id, WHOOP_PROVIDER)
-    whoop["configured"] = whoop_configured()
-    fitbit = latest_wearable_summary(db, profile.id, FITBIT_PROVIDER)
-    fitbit["configured"] = fitbit_configured()
-
     return {
         "user_id": profile.id,
-        "whoop": whoop,
-        "fitbit": fitbit,
+        **{
+            name: {
+                **latest_wearable_summary(db, profile.id, name),
+                "configured": provider.configured(),
+            }
+            for name, provider in PROVIDERS.items()
+        },
     }
 
 
@@ -2550,258 +2578,200 @@ def export_user_data(
     return build_user_data_export(db, profile)
 
 
-@app.get("/integrations/whoop/connect")
-def connect_whoop(
-    request: Request,
-    db: Session = Depends(get_db),
-):
-    profile = current_profile_from_request(request, db)
+def get_provider(name):
+    provider = PROVIDERS.get(name)
+    if not provider:
+        raise HTTPException(status_code=404, detail="Unknown wearable provider.")
+    return provider
 
-    if not whoop_configured():
-        return integration_redirect(
-            WHOOP_PROVIDER,
-            "error",
-            "whoop_not_configured",
-        )
+
+def integration_connection(db, user_id, name):
+    return db.query(models.WearableConnection).filter_by(user_id=user_id, provider=name).first()
+
+
+@app.get("/integrations/{name}/connect")
+@app.post("/integrations/{name}/connect")
+def connect_wearable(name: str, request: Request, db: Session = Depends(get_db)):
+    provider = get_provider(name)
+    profile = current_profile_from_request(request, db)
+    if not provider.configured():
+        if request.method == "GET":
+            return integration_redirect(name, "error", f"{name}_not_configured")
+        raise HTTPException(status_code=503, detail=f"{provider.label} is not configured.")
 
     state = generate_oauth_state()
-    create_auth_token(
-        db,
-        purpose="whoop_oauth_state",
-        profile_id=profile.id,
-        expires_minutes=10,
-        metadata={"provider": WHOOP_PROVIDER},
-        raw_token=state,
-    )
-
     try:
-        authorization_url = whoop_authorization_url(state)
+        token_cipher()
+        url, verifier = provider.authorize(state)
+        metadata = {"provider": name}
+        if verifier:
+            metadata["verifier"] = encrypt_token(verifier)
     except WearableConfigError:
-        return integration_redirect(
-            WHOOP_PROVIDER,
-            "error",
-            "whoop_not_configured",
-        )
+        raise HTTPException(status_code=503, detail="Wearable configuration unavailable.") from None
 
-    return RedirectResponse(url=authorization_url, status_code=302)
-
-
-@app.get("/integrations/fitbit/connect")
-def connect_fitbit(
-    request: Request,
-    db: Session = Depends(get_db),
-):
-    profile = current_profile_from_request(request, db)
-
-    if not fitbit_configured():
-        return integration_redirect(
-            FITBIT_PROVIDER,
-            "error",
-            "fitbit_not_configured",
-        )
-
-    state = generate_oauth_state()
     create_auth_token(
-        db,
-        purpose="fitbit_oauth_state",
-        profile_id=profile.id,
-        expires_minutes=10,
-        metadata={"provider": FITBIT_PROVIDER},
-        raw_token=state,
+        db, purpose=f"{name}_oauth_state", profile_id=profile.id,
+        expires_minutes=10, metadata=metadata, raw_token=state,
     )
-
-    try:
-        authorization_url = fitbit_authorization_url(state)
-    except WearableConfigError:
-        return integration_redirect(
-            FITBIT_PROVIDER,
-            "error",
-            "fitbit_not_configured",
-        )
-
-    return RedirectResponse(url=authorization_url, status_code=302)
+    headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+    if request.method == "GET":
+        return RedirectResponse(url, status_code=302, headers=headers)
+    return JSONResponse({"authorization_url": url}, headers=headers)
 
 
-@app.get("/integrations/whoop/callback")
-def whoop_callback(
+@app.get("/integrations/{name}/callback")
+def wearable_callback(
+    name: str,
     code: str | None = None,
     state: str | None = None,
     error: str | None = None,
     db: Session = Depends(get_db),
 ):
-    if error:
-        return integration_redirect(WHOOP_PROVIDER, "error", "provider_denied")
+    provider = get_provider(name)
+    auth_state = get_valid_auth_token(db, state, f"{name}_oauth_state")
+    if not auth_state or not auth_state.profile_id:
+        return integration_redirect(name, "error", "invalid_state")
 
-    auth_state = get_valid_auth_token(db, state, "whoop_oauth_state")
-    if not code or not auth_state or not auth_state.profile_id:
-        return integration_redirect(WHOOP_PROVIDER, "error", "invalid_state")
-
-    try:
-        token_payload = exchange_whoop_code(code)
-        upsert_wearable_connection(
-            db,
-            auth_state.profile_id,
-            WHOOP_PROVIDER,
-            token_payload,
-        )
-        consume_auth_token(db, auth_state)
-    except (WearableConfigError, WearableProviderError):
-        return integration_redirect(WHOOP_PROVIDER, "error", "connection_failed")
-
-    return integration_redirect(WHOOP_PROVIDER, "connected")
-
-
-@app.get("/integrations/fitbit/callback")
-def fitbit_callback(
-    code: str | None = None,
-    state: str | None = None,
-    error: str | None = None,
-    db: Session = Depends(get_db),
-):
-    if error:
-        return integration_redirect(FITBIT_PROVIDER, "error", "provider_denied")
-
-    auth_state = get_valid_auth_token(db, state, "fitbit_oauth_state")
-    if not code or not auth_state or not auth_state.profile_id:
-        return integration_redirect(FITBIT_PROVIDER, "error", "invalid_state")
+    user_id = auth_state.profile_id
+    if name == OURA_PROVIDER:
+        # Serialize OAuth completion with deletion so an in-flight callback
+        # cannot restore access after the user has opted out.
+        lock_profile(db, user_id)
+    metadata = token_metadata(auth_state)
+    # Claim the state before the exchange, including denials and failed exchanges.
+    claimed = db.execute(
+        update(models.AuthToken)
+        .where(models.AuthToken.id == auth_state.id, models.AuthToken.used_at.is_(None))
+        .values(used_at=utcnow_iso(), token_metadata="{}")
+    ).rowcount
+    if not claimed:
+        db.rollback()
+        return integration_redirect(name, "error", "invalid_state")
+    if error or not code:
+        db.commit()
+        return integration_redirect(name, "error", "provider_denied")
 
     try:
-        token_payload = exchange_fitbit_code(code)
-        upsert_wearable_connection(
-            db,
-            auth_state.profile_id,
-            FITBIT_PROVIDER,
-            token_payload,
-        )
-        consume_auth_token(db, auth_state)
+        verifier = decrypt_token(metadata.get("verifier"))
+        payload = provider.exchange(code, verifier)
+        upsert_wearable_connection(db, user_id, name, payload)
     except (WearableConfigError, WearableProviderError):
-        return integration_redirect(FITBIT_PROVIDER, "error", "connection_failed")
+        db.rollback()
+        db.query(models.AuthToken).filter_by(id=auth_state.id, used_at=None).update({
+            "used_at": utcnow_iso(), "token_metadata": "{}",
+        })
+        db.commit()
+        return integration_redirect(name, "error", "connection_failed")
+    return integration_redirect(name, "connected")
 
-    return integration_redirect(FITBIT_PROVIDER, "connected")
 
-
-@app.post("/integrations/whoop/sync")
-def sync_whoop(
-    request: Request,
-    db: Session = Depends(get_db),
-):
+@app.post("/integrations/{name}/sync")
+def sync_wearable(name: str, request: Request, db: Session = Depends(get_db)):
+    provider = get_provider(name)
     profile = current_profile_from_request(request, db)
-    connection = db.query(models.WearableConnection).filter(
-        models.WearableConnection.user_id == profile.id,
-        models.WearableConnection.provider == WHOOP_PROVIDER,
-    ).first()
-
+    connection = integration_connection(db, profile.id, name)
     if not connection:
-        raise HTTPException(
-            status_code=404,
-            detail="WHOOP is not connected",
-        )
+        raise HTTPException(status_code=400, detail=f"{provider.label} is not connected")
 
     try:
-        result = sync_whoop_data(db, connection)
+        result = provider.sync(db, connection)
     except (WearableConfigError, WearableProviderError) as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=str(exc),
-        ) from exc
-    workout_plan = generate_workout_plan(
-        profile.goal,
-        profile.experience_level,
-        profile.workout_days,
-        db,
-        "Gym",
-    )
-    wearable_workout_detection = auto_match_wearable_workouts(db, profile, workout_plan)
+        db.rollback()
+        status_code = 502
+        if isinstance(exc, WearableRateLimitError):
+            status_code = 429
+        elif isinstance(exc, WearablePermissionError):
+            status_code = 403
+        raise HTTPException(status_code=status_code, detail=str(exc)) from None
 
+    if name == OURA_PROVIDER:
+        return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
+
+    workout_plan = generate_workout_plan(
+        profile.goal, profile.experience_level, profile.workout_days, db, "Gym",
+    )
     return {
         **result,
-        "status": latest_wearable_summary(db, profile.id, WHOOP_PROVIDER),
-        "wearable_workout_detection": wearable_workout_detection,
+        "status": latest_wearable_summary(db, profile.id, name),
+        "wearable_workout_detection": auto_match_wearable_workouts(db, profile, workout_plan),
     }
 
 
-@app.post("/integrations/fitbit/sync")
-def sync_fitbit(
-    request: Request,
-    db: Session = Depends(get_db),
-):
+@app.delete("/integrations/{name}")
+def disconnect_wearable(name: str, request: Request, db: Session = Depends(get_db)):
+    get_provider(name)
     profile = current_profile_from_request(request, db)
-    connection = db.query(models.WearableConnection).filter(
-        models.WearableConnection.user_id == profile.id,
-        models.WearableConnection.provider == FITBIT_PROVIDER,
-    ).first()
+    return remove_wearable(db, profile.id, name)
 
-    if not connection:
-        raise HTTPException(
-            status_code=404,
-            detail="Fitbit is not connected",
-        )
 
-    try:
-        result = sync_fitbit_data(db, connection)
-    except (WearableConfigError, WearableProviderError) as exc:
-        raise HTTPException(
-            status_code=502,
-            detail=str(exc),
-        ) from exc
-    workout_plan = generate_workout_plan(
-        profile.goal,
-        profile.experience_level,
-        profile.workout_days,
-        db,
-        "Gym",
+def remove_wearable(db, user_id, name):
+    provider = get_provider(name)
+    lock_profile(db, user_id)
+    connection = integration_connection(db, user_id, name)
+    if name == OURA_PROVIDER:
+        # Invalidate outstanding authorizations and deletion codes together.
+        db.query(models.AuthToken).filter_by(
+            profile_id=user_id, used_at=None,
+        ).filter(models.AuthToken.purpose.in_(
+            (f"{name}_oauth_state", OURA_DELETION_PURPOSE)
+        )).update({"used_at": utcnow_iso(), "token_metadata": "{}"})
+        # Remove provider-specific records from older local versions on request.
+        for model in (models.WearableDailyMetric, models.WearableWorkout):
+            db.query(model).filter_by(user_id=user_id, provider=name).delete()
+    result = {"provider": name, "connected": False, "message": f"{provider.label} disconnected"}
+    if connection:
+        if provider.revoke:
+            try:
+                provider.revoke(decrypt_token(connection.access_token_encrypted))
+                result["revoked"] = True
+            except (WearableConfigError, WearableProviderError):
+                result["revoked"] = False
+                result["message"] += " locally. Revoke access in Oura to finish disconnecting."
+        db.delete(connection)
+    db.commit()
+    return result
+
+
+@app.post("/privacy/oura/request")
+def request_oura_deletion(request_data: schemas.EmailRequest, db: Session = Depends(get_db)):
+    if not os.getenv("SENDGRID_API_KEY") or not os.getenv("SENDGRID_FROM"):
+        raise HTTPException(status_code=503, detail="Email verification is unavailable. Use Profile to disconnect Oura.")
+    # Use the same response for unknown accounts, retries and delivery failures.
+    response = {"message": "If this address matches a Fit Buddy account, check your email for a code."}
+    profile = db.query(models.UserProfile).filter_by(email=request_data.email.strip()).first()
+    if not profile:
+        return response
+    lock_profile(db, profile.id)
+    tokens = db.query(models.AuthToken).filter_by(profile_id=profile.id, purpose=OURA_DELETION_PURPOSE)
+    if tokens.filter(models.AuthToken.created_at >= (utcnow() - timedelta(minutes=2)).isoformat()).first():
+        return response
+    tokens.filter_by(used_at=None).update({"used_at": utcnow_iso()})
+    code = create_auth_token(db, purpose=OURA_DELETION_PURPOSE, profile_id=profile.id, expires_minutes=15)
+    body = (
+        "You requested removal of your Oura connection and related data from Fit Buddy. "
+        "This does not delete your Fit Buddy account or your Oura account.\n\n"
+        "Enter this one-time code on the Fit Buddy privacy page and confirm deletion within 15 minutes.\n\n"
+        f"{frontend_url('/privacy#oura-deletion')}\n\n"
+        f"{code}\n\n"
+        "If you did not request this, ignore this email. Never share this code."
     )
-    wearable_workout_detection = auto_match_wearable_workouts(db, profile, workout_plan)
-
-    return {
-        **result,
-        "status": latest_wearable_summary(db, profile.id, FITBIT_PROVIDER),
-        "wearable_workout_detection": wearable_workout_detection,
-    }
-
-
-@app.delete("/integrations/whoop")
-def disconnect_whoop(
-    request: Request,
-    db: Session = Depends(get_db),
-):
-    profile = current_profile_from_request(request, db)
-    connection = db.query(models.WearableConnection).filter(
-        models.WearableConnection.user_id == profile.id,
-        models.WearableConnection.provider == WHOOP_PROVIDER,
-    ).first()
-
-    if connection:
-        db.delete(connection)
+    if not send_auth_email(profile.email, "Confirm Oura data deletion in Fit Buddy", body):
+        tokens.filter_by(token_hash=hash_secure_token(code)).delete()
         db.commit()
-
-    return {
-        "provider": WHOOP_PROVIDER,
-        "connected": False,
-        "message": "WHOOP disconnected",
-    }
+    return response
 
 
-@app.delete("/integrations/fitbit")
-def disconnect_fitbit(
-    request: Request,
-    db: Session = Depends(get_db),
-):
-    profile = current_profile_from_request(request, db)
-    connection = db.query(models.WearableConnection).filter(
-        models.WearableConnection.user_id == profile.id,
-        models.WearableConnection.provider == FITBIT_PROVIDER,
-    ).first()
-
-    if connection:
-        db.delete(connection)
-        db.commit()
-
-    return {
-        "provider": FITBIT_PROVIDER,
-        "connected": False,
-        "message": "Fitbit disconnected",
-    }
+@app.post("/privacy/oura/confirm")
+def confirm_oura_deletion(request_data: schemas.VerifyEmailRequest, db: Session = Depends(get_db)):
+    code = request_data.token.strip()
+    token = get_valid_auth_token(db, code, OURA_DELETION_PURPOSE)
+    if token and token.profile_id:
+        lock_profile(db, token.profile_id)
+        # Recheck under the lock in case another request consumed the code.
+        token = get_valid_auth_token(db, code, OURA_DELETION_PURPOSE)
+    if not token or not token.profile_id:
+        raise HTTPException(status_code=400, detail="This code is invalid or expired. Request a new code.")
+    return remove_wearable(db, token.profile_id, OURA_PROVIDER)
 
 
 @app.post("/whoop/analyze")
@@ -2927,30 +2897,8 @@ def login(
 
 
 @app.get("/me")
-def get_current_user(
-    token: str,
-    db: Session = Depends(get_db)
-):
-    payload = decode_access_token(token)
-
-    if not payload:
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or expired token"
-        )
-
-    user_id = payload.get("user_id")
-
-    user = db.query(models.UserProfile).filter(
-        models.UserProfile.id == user_id
-    ).first()
-
-    if not user:
-        raise HTTPException(
-            status_code=404,
-            detail="User not found"
-        )
-
+def get_current_user(request: Request, db: Session = Depends(get_db)):
+    user = current_profile_from_request(request, db)
     return {
         "id": user.id,
         "name": user.name,

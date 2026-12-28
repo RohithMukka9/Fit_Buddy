@@ -98,6 +98,9 @@ type WhoopAnalysis = {
 
 type WearableMetric = {
   date: string;
+  oura_readiness_score: number | null;
+  average_hr: number | null;
+  lowest_sleep_hr: number | null;
   sleep_minutes: number | null;
   sleep_score: number | null;
   recovery_score: number | null;
@@ -129,16 +132,30 @@ type WearableProviderStatus = {
   provider: string | null;
   last_synced_at: string | null;
   latest_metrics: WearableMetric | null;
+  latest_sleep?: WearableMetric | null;
   latest_workout: WearableWorkout | null;
 };
 
-type WearableProvider = "whoop" | "fitbit";
+const wearableProviders = [
+  {
+    provider: "whoop",
+    name: "WHOOP",
+    description: "Sync recovery, sleep, strain, workouts, and body measurements into Fit Buddy.",
+  },
+  {
+    provider: "fitbit",
+    name: "Fitbit",
+    description: "Sync Fitbit health data through Google Health API, including sleep, steps, active minutes, calories burned, weight, heart rate, and workouts.",
+  },
+  {
+    provider: "oura",
+    name: "Oura Ring",
+    description: "Choose which Oura data to share. Sync Now shows your latest sleep, readiness, activity, heart rate, and workout here. Fit Buddy clears the readings when you leave this view or disconnect. Oura data stays out of AI coaching and saved history.",
+  },
+] as const;
 
-type IntegrationStatus = {
-  user_id: number;
-  whoop: WearableProviderStatus;
-  fitbit?: WearableProviderStatus;
-};
+type WearableProvider = (typeof wearableProviders)[number]["provider"];
+type IntegrationStatus = { user_id: number } & Record<WearableProvider, WearableProviderStatus>;
 
 export default function ProfilePage() {
   const router = useRouter();
@@ -176,6 +193,20 @@ export default function ProfilePage() {
   const [whoopAnalysis, setWhoopAnalysis] = useState<WhoopAnalysis | null>(null);
   const [integrationStatus, setIntegrationStatus] = useState<IntegrationStatus | null>(null);
   const [integrationLoading, setIntegrationLoading] = useState(false);
+  const [ouraView, setOuraView] = useState<WearableProviderStatus | null>(null);
+  const ouraRequest = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    function clearOuraView() {
+      ouraRequest.current?.abort();
+      setOuraView(null);
+    }
+    window.addEventListener("pagehide", clearOuraView);
+    return () => {
+      window.removeEventListener("pagehide", clearOuraView);
+      ouraRequest.current?.abort();
+    };
+  }, []);
 
   async function refreshIntegrations(authToken = localStorage.getItem("token")) {
     if (!authToken) {
@@ -206,14 +237,17 @@ export default function ProfilePage() {
     const integration = params.get("integration");
     const status = params.get("status");
 
-    if ((integration !== "whoop" && integration !== "fitbit") || !status) {
+    const selected = wearableProviders.find(({ provider }) => provider === integration);
+    if (!selected || !status) {
       return;
     }
 
-    const providerLabel = integration === "fitbit" ? "Fitbit" : "WHOOP";
+    const providerLabel = selected.name;
 
     if (status === "connected") {
       setMessage(`${providerLabel} connected successfully. You can sync your latest data now.`);
+    } else if (params.get("reason") === "provider_denied") {
+      setMessage(`${providerLabel} connection was canceled.`);
     } else if (params.get("reason") === `${integration}_not_configured`) {
       setMessage(`${providerLabel} is not configured on the backend yet.`);
     } else {
@@ -234,7 +268,7 @@ export default function ProfilePage() {
 
       try {
         const meResponse = await fetch(
-          apiUrl(`/me?token=${token}`),
+          apiUrl("/me"), { headers: { Authorization: `Bearer ${token}` } },
         );
 
         if (!meResponse.ok) {
@@ -572,7 +606,7 @@ export default function ProfilePage() {
     }
   }
 
-  function handleIntegrationConnect(provider: WearableProvider) {
+  async function handleIntegrationConnect(provider: WearableProvider) {
     const token = localStorage.getItem("token");
 
     if (!token) {
@@ -580,9 +614,22 @@ export default function ProfilePage() {
       return;
     }
 
-    window.location.href = apiUrl(
-      `/integrations/${provider}/connect?token=${encodeURIComponent(token)}`,
-    );
+    setIntegrationLoading(true);
+    setMessage("");
+    try {
+      const response = await fetch(apiUrl(`/integrations/${provider}/connect`), {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await response.json();
+      if (!response.ok || !data.authorization_url) {
+        throw new Error(data.detail || "Could not start the connection.");
+      }
+      window.location.assign(data.authorization_url);
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "Could not start the connection.");
+      setIntegrationLoading(false);
+    }
   }
 
   async function handleIntegrationSync(provider: WearableProvider) {
@@ -595,10 +642,17 @@ export default function ProfilePage() {
 
     setIntegrationLoading(true);
     setMessage("");
+    const controller = new AbortController();
+    if (provider === "oura") {
+      setOuraView(null);
+      ouraRequest.current = controller;
+    }
 
     try {
       const response = await fetch(apiUrl(`/integrations/${provider}/sync`), {
         method: "POST",
+        signal: controller.signal,
+        cache: "no-store",
         headers: {
           Authorization: `Bearer ${token}`,
         },
@@ -609,29 +663,22 @@ export default function ProfilePage() {
         throw new Error(data.detail || `Could not sync ${providerLabel(provider)} data.`);
       }
 
-      setIntegrationStatus((current) =>
-        current
-          ? {
-              ...current,
-              [provider]: {
-                ...data.status,
-                configured: current[provider]?.configured ?? true,
-              },
-            }
-          : {
-              user_id: userData?.id ?? 0,
-              whoop: emptyProviderStatus("whoop"),
-              fitbit: emptyProviderStatus("fitbit"),
-              [provider]: {
-                ...data.status,
-                configured: true,
-              },
-            },
-      );
+      if (controller.signal.aborted) return;
+      if (provider === "oura") {
+        setOuraView({ ...data.status, configured: true });
+      } else {
+        await refreshIntegrations(token);
+      }
+      const missing = data.unavailable?.length
+        ? ` Unavailable data: ${data.unavailable.join(", ").replaceAll("_", " ")}. Check Oura permissions and membership.`
+        : "";
       setMessage(
-        `${providerLabel(provider)} synced: ${data.daily_metrics_synced} daily records and ${data.workouts_synced} workouts.`,
+        provider === "oura"
+          ? `Oura Ring synced successfully. Your latest readings are shown below.${missing}`
+          : `${providerLabel(provider)} synced successfully. ${data.daily_metrics_synced} daily records and ${data.workouts_synced} workouts.${missing}`,
       );
     } catch (error) {
+      if (controller.signal.aborted) return;
       console.error(`Error syncing ${provider}:`, error);
       setMessage(
         error instanceof Error
@@ -653,6 +700,7 @@ export default function ProfilePage() {
 
     setIntegrationLoading(true);
     setMessage("");
+    if (provider === "oura") setOuraView(null);
 
     try {
       const response = await fetch(apiUrl(`/integrations/${provider}`), {
@@ -668,7 +716,7 @@ export default function ProfilePage() {
       }
 
       await refreshIntegrations(token);
-      setMessage(`${providerLabel(provider)} disconnected.`);
+      setMessage(data.revoked === false ? data.message : `${providerLabel(provider)} disconnected successfully.`);
     } catch (error) {
       console.error(`Error disconnecting ${provider}:`, error);
       setMessage(
@@ -703,12 +751,6 @@ export default function ProfilePage() {
   }
 
   const selectedWorkoutDays = Number(form.workout_days || profile.workout_days);
-  const whoopStatus = integrationStatus?.whoop;
-  const whoopConnected = Boolean(whoopStatus?.connected);
-  const whoopConfigured = whoopStatus?.configured ?? false;
-  const fitbitStatus = integrationStatus?.fitbit;
-  const fitbitConnected = Boolean(fitbitStatus?.connected);
-  const fitbitConfigured = fitbitStatus?.configured ?? false;
 
   return (
     <main className="min-h-screen bg-[#0a0a0a] text-[#e5e2e1]">
@@ -1038,31 +1080,26 @@ export default function ProfilePage() {
             </ProfileCard>
 
             <ProfileCard title="Wearable Integrations" className="lg:col-span-3">
-              <WearableIntegrationPanel
-                provider="whoop"
-                name="WHOOP"
-                description="Sync recovery, sleep, strain, workouts, and body measurements into Fit Buddy."
-                status={whoopStatus}
-                connected={whoopConnected}
-                configured={whoopConfigured}
-                loading={integrationLoading}
-                onConnect={() => handleIntegrationConnect("whoop")}
-                onSync={() => handleIntegrationSync("whoop")}
-                onDisconnect={() => handleIntegrationDisconnect("whoop")}
-              />
-
-              <WearableIntegrationPanel
-                provider="fitbit"
-                name="Fitbit"
-                description="Sync Fitbit health data through Google Health API, including sleep, steps, active minutes, calories burned, weight, heart rate, and workouts."
-                status={fitbitStatus}
-                connected={fitbitConnected}
-                configured={fitbitConfigured}
-                loading={integrationLoading}
-                onConnect={() => handleIntegrationConnect("fitbit")}
-                onSync={() => handleIntegrationSync("fitbit")}
-                onDisconnect={() => handleIntegrationDisconnect("fitbit")}
-              />
+              {wearableProviders.map(({ provider, name, description }) => {
+                const status = provider === "oura" && ouraView
+                  ? ouraView
+                  : integrationStatus?.[provider];
+                return (
+                  <WearableIntegrationPanel
+                    key={provider}
+                    provider={provider}
+                    name={name}
+                    description={description}
+                    status={status}
+                    connected={Boolean(status?.connected)}
+                    configured={Boolean(status?.configured)}
+                    loading={integrationLoading}
+                    onConnect={() => handleIntegrationConnect(provider)}
+                    onSync={() => handleIntegrationSync(provider)}
+                    onDisconnect={() => handleIntegrationDisconnect(provider)}
+                  />
+                );
+              })}
             </ProfileCard>
 
             <ProfileCard title="Whoop Export Score" className="lg:col-span-3">
@@ -1293,21 +1330,33 @@ function WearableIntegrationPanel({
   onDisconnect: () => void;
 }) {
   const latestMetrics = status?.latest_metrics;
+  const latestSleep = status?.latest_sleep ?? latestMetrics;
   const latestWorkout = status?.latest_workout;
-  const metrics =
-    provider === "fitbit"
-      ? [
-          ["Last synced", formatDateTime(status?.last_synced_at)],
-          ["Sleep", formatSleepMinutes(latestMetrics?.sleep_minutes)],
-          ["Steps", formatOptional(latestMetrics?.steps)],
-          ["Active", formatOptional(latestMetrics?.active_minutes, " min")],
-        ]
-      : [
-          ["Last synced", formatDateTime(status?.last_synced_at)],
-          ["Recovery", formatOptional(latestMetrics?.recovery_score, "%")],
-          ["Sleep", formatSleepMinutes(latestMetrics?.sleep_minutes)],
-          ["Strain", formatOptional(latestMetrics?.strain)],
-        ];
+  const metrics = [
+    ["Last synced", formatDateTime(status?.last_synced_at)],
+    ["Sleep", formatSleepMinutes(latestSleep?.sleep_minutes)],
+  ];
+  if (provider === "whoop") {
+    metrics.push(
+      ["Recovery", formatOptional(latestMetrics?.recovery_score, "%")],
+      ["Strain", formatOptional(latestMetrics?.strain)],
+    );
+  } else {
+    metrics.push(
+      ["Steps", formatOptional(latestMetrics?.steps)],
+      ["Active", formatOptional(latestMetrics?.active_minutes, " min")],
+    );
+  }
+  if (provider === "oura") {
+    metrics.push(
+      ["Oura Readiness", formatOptional(latestMetrics?.oura_readiness_score ?? latestSleep?.oura_readiness_score, "/100")],
+      ["Sleep score", formatOptional(latestSleep?.sleep_score, "/100")],
+      ["Avg HR (UTC)", formatOptional(latestMetrics?.average_hr, " bpm")],
+      ["Lowest sleep HR", formatOptional(latestSleep?.lowest_sleep_hr, " bpm")],
+      ["Sleep HRV", formatOptional(latestSleep?.hrv, " ms")],
+      ["Total calories", formatOptional(latestMetrics?.calories_burned, " kcal")],
+    );
+  }
 
   return (
     <div className="rounded-xl border border-white/10 bg-[#0f0f0f] p-5">
@@ -1329,8 +1378,10 @@ function WearableIntegrationPanel({
             </span>
           </div>
           <p className="mt-3 max-w-3xl text-sm leading-6 text-[#c5c9ac]">
-            {description} Synced data feeds dashboard insights, readiness scoring,
-            AI Trainer context, and future adaptive plan upgrades.
+            {description}
+            {provider === "oura"
+              ? " Disconnect to stop access and request revocation at Oura."
+              : " Synced data feeds dashboard insights, readiness scoring, and AI Trainer context."}
           </p>
           {!configured && (
             <p className="mt-3 rounded-lg border border-[#f97316]/30 bg-[#f97316]/10 px-4 py-3 text-sm text-[#ffcfad]">
@@ -1372,11 +1423,13 @@ function WearableIntegrationPanel({
         </div>
       </div>
 
-      <div className="mt-5 grid gap-3 md:grid-cols-4">
-        {metrics.map(([label, value]) => (
-          <ScoreTile key={label} label={label} value={value} />
-        ))}
-      </div>
+      {(provider !== "oura" || status?.last_synced_at) && (
+        <div className="mt-5 grid gap-3 md:grid-cols-4">
+          {metrics.map(([label, value]) => (
+            <ScoreTile key={label} label={label} value={value} />
+          ))}
+        </div>
+      )}
 
       {latestWorkout && (
         <div className="mt-5 rounded-xl border border-white/10 bg-[#1c1b1b] p-5">
@@ -1396,10 +1449,12 @@ function WearableIntegrationPanel({
               label="Calories"
               value={formatOptional(latestWorkout.calories, " kcal")}
             />
-            <PlainRow
-              label="Avg HR"
-              value={formatOptional(latestWorkout.avg_hr, " bpm")}
-            />
+            {provider !== "oura" && (
+              <PlainRow
+                label="Avg HR"
+                value={formatOptional(latestWorkout.avg_hr, " bpm")}
+              />
+            )}
           </div>
         </div>
       )}
@@ -1619,18 +1674,7 @@ function formatDateTime(value: string | null | undefined) {
 }
 
 function providerLabel(provider: WearableProvider) {
-  return provider === "fitbit" ? "Fitbit" : "WHOOP";
-}
-
-function emptyProviderStatus(provider: WearableProvider): WearableProviderStatus {
-  return {
-    connected: false,
-    configured: false,
-    provider,
-    last_synced_at: null,
-    latest_metrics: null,
-    latest_workout: null,
-  };
+  return wearableProviders.find((item) => item.provider === provider)?.name ?? provider;
 }
 
 function targetWeight(profile: ProfileData) {

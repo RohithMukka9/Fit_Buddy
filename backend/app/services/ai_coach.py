@@ -15,6 +15,7 @@ from app.services.fitness_calculator import (
 from app.services.workout_generator import generate_workout_plan
 from app.services.diet_generator import generate_diet_plan
 from app.services.progress_analytics import generate_progress_analytics
+from app.services.wearable_service import active_provider
 from app import models
 
 
@@ -331,6 +332,8 @@ def _summarize_workout_sessions(profile, db):
 
 
 def _summarize_readiness(profile, db):
+    if not active_provider(db, profile.id):
+        return "Wearable Readiness: Connect and sync a wearable for adaptive training guidance."
     readiness = db.query(models.ReadinessScore).filter(
         models.ReadinessScore.user_id == profile.id,
     ).order_by(
@@ -345,7 +348,7 @@ def _summarize_readiness(profile, db):
         )
 
     return "\n".join([
-        "Wearable Readiness:",
+        "Fit Buddy Readiness:",
         f"- Date: {readiness.date}",
         f"- Status: {readiness.readiness_status}",
         f"- Score: {readiness.readiness_score}",
@@ -356,8 +359,12 @@ def _summarize_readiness(profile, db):
 
 
 def _summarize_wearable_habits(profile, db):
+    provider = active_provider(db, profile.id)
+    if not provider:
+        return "Wearable Habit Signals: No synced wearable metrics yet."
     recent_metrics = db.query(models.WearableDailyMetric).filter(
         models.WearableDailyMetric.user_id == profile.id,
+        models.WearableDailyMetric.provider == provider,
     ).order_by(
         models.WearableDailyMetric.date.desc(),
         models.WearableDailyMetric.id.desc(),
